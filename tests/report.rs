@@ -19,9 +19,9 @@ fn t60_from_synthetic_decay_matches() {
     for want in [0.3f64, 0.5, 1.0] {
         let ir = decay_ir(want, fs, want * 1.5);
         let rep = BakeReport::from_ir(&ir, fs, &[1000.0]);
-        let got = rep.bands[0].t60_s;
-        println!("注入 T60 {want:.2} s ⇒ 报告 {got:.3} s（偏差 {:.1}%）", (got - want) / want * 100.0);
-        assert!((got - want).abs() / want < 0.10, "T60 偏差过大：{got:.3} vs {want}");
+        let got = rep.bands[0].t30_s;
+        println!("注入 T30 {want:.2} s ⇒ 报告 {got:.3} s（偏差 {:.1}%）", (got - want) / want * 100.0);
+        assert!((got - want).abs() / want < 0.10, "T30 偏差过大：{got:.3} vs {want}");
     }
 }
 
@@ -43,10 +43,10 @@ fn report_from_poles_only_fills_t60() {
         rart_core::bundle::Mode { band: 4, t60: 0.5, left: vec![1.0], right: vec![1.0] },
     ];
     let rep = BakeReport::from_poles(&modes, &rart_baker::DEFAULT_BANDS_HZ);
-    println!("带0 T60 = {:.3}，带3 T60 = {:.3}", rep.bands[0].t60_s, rep.bands[3].t60_s);
-    assert!((rep.bands[0].t60_s - 1.0).abs() < 1e-12);
-    assert!((rep.bands[3].t60_s - 0.5).abs() < 1e-12);
+    println!("带0 T30 = {:.3}，带3 T30 = {:.3}", rep.bands[0].t30_s, rep.bands[3].t30_s);
+    assert!((rep.bands[0].t30_s - 1.0).abs() < 1e-12);
+    assert!((rep.bands[3].t30_s - 0.5).abs() < 1e-12);
     // 没有极点的带必须是 NaN 而不是 0（0 会被误读成"瞬时衰减"）
-    assert!(rep.bands[1].t60_s.is_nan(), "无极点的带应为 NaN");
+    assert!(rep.bands[1].t30_s.is_nan(), "无极点的带应为 NaN");
     assert!(rep.bands[0].c50_db.is_nan());
 }

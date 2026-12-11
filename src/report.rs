@@ -4,7 +4,7 @@
 //!
 //! | 字段 | 口径 |
 //! |---|---|
-//! | `t60_s` | `metrics::t30()`：在 **−5…−35 dB** 段测斜率后按 **60 dB 外推**（内部即 `60·Δt/30`）|
+//! | `t30_s` | **T30**（ISO 3382-1 的正式参数名）：−5…−35 dB 段测斜率后按 60 dB 外推（`60·Δt/30`）。⛔ 标准里**没有 "T60"** 这个参数 |
 //! | `edt_s` | 0…−10 dB 的 EDC 斜率（早期衰变）|
 //! | `c50_db` / `c80_db` | 早/晚能量比，切点 50 ms / 80 ms |
 //! | `d50` | 50 ms 内能量占比（0…1）|
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BandMetric {
     pub band_hz: f64,
-    pub t60_s: f64,
+    pub t30_s: f64,
     pub edt_s: f64,
     pub c50_db: f64,
     pub c80_db: f64,
@@ -28,6 +28,9 @@ pub struct BandMetric {
 }
 
 /// 报告来源（可复现性：同一个数字，来自 IR 还是极点，含义不同）。
+///
+/// ⚠️ `Poles` 一路给出的是"最慢极点/调和平均"的近似，**不是** ISO 3382-1 定义的
+/// EDC 反向积分斜率 ⇒ 只能当内部体检，不能当验收数据（见 `rart-core/doc/EVAL01`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     /// 由脉冲响应算出（全套指标）
@@ -61,7 +64,7 @@ impl BakeReport {
                 // ⚠️ `t30()` 返回的**已经是 60 dB 外推值**（`metrics::t_from_edc` 里是 `60·Δt/span`）。
                 // `[踩过]` 第一版在这里又乘了 2，报告直接偏大一倍（注入 0.30 s 量出 0.603 s）——
                 // 这正是"口径没写清"的典型：函数名叫 `t30`，返回的却是 T60。
-                t60_s: if t30.is_finite() { t30 } else { f64::NAN },
+                t30_s: if t30.is_finite() { t30 } else { f64::NAN },
                 edt_s: m::edt(&x, fs),
                 c50_db: m::c50(&x, fs),
                 c80_db: m::c80(&x, fs),
@@ -70,7 +73,7 @@ impl BakeReport {
             });
         }
         Self { source: Source::Ir, fs, bands,
-               note: "t60 = metrics::t30()，即在 −5…−35 dB 段测斜率后按 60 dB 外推（已含外推，勿再 ×2）；逐带计算（对该带滤波后的 IR）".into() }
+               note: "t30 = metrics::t30()，即 ISO 3382-1 的 T30（−5…−35 dB 段斜率按 60 dB 外推，已含外推，勿再 ×2）；逐带计算（对该带滤波后的 IR）。⛔ ISO 3382-1 无 T60 参数".into() }
     }
 
     /// 从产物的极点汇总（只有 T60；用于"产物自检"而不必重跑仿真）。
@@ -79,11 +82,11 @@ impl BakeReport {
         let (t_pole, _t_slow, count) = rart_core::late::pole_t60_bands(&pairs, centers_hz.len());
         let bands = centers_hz.iter().enumerate().map(|(b, &fc)| BandMetric {
             band_hz: fc,
-            t60_s: t_pole[b],
+            t30_s: t_pole[b],
             edt_s: f64::NAN, c50_db: f64::NAN, c80_db: f64::NAN, d50: f64::NAN, ts_ms: f64::NAN,
         }).collect::<Vec<_>>();
         Self { source: Source::Poles, fs: f64::NAN, bands,
-               note: format!("仅 T60（逐带按 1/T60 平均）；各带极点个数 {:?}",
+               note: format!("仅 T30 近似（逐带按 1/T30 平均，**未按 ISO 的 EDC 反向积分**）；各带极点个数 {:?}",
                              count.iter().take(centers_hz.len()).collect::<Vec<_>>()) }
     }
 }

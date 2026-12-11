@@ -73,7 +73,7 @@ fn cmd_build(args: &[String]) -> i32 {
     }
     println!("
 === 逐带 T60：模态 vs Sabine vs Eyring（独立方法）===");
-    println!("{:>8}{:>10}{:>10}{:>10}{:>12}", "band", "模态 s", "Sabine s", "Eyring s", "偏差%");
+    println!("{:>8}{:>10}{:>10}{:>10}{:>12}", "band", "T30 模态 s", "Sabine s", "Eyring s", "偏差%");
     for r in &o.t60 {
         println!("{:>8.0}{:>10.3}{:>10.3}{:>10.3}{:>12.1}",
                  r.band_hz, r.t60_modal, r.t60_sabine, r.t60_eyring, r.err_vs_eyring_pct);
@@ -89,7 +89,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let worst_tilt = o.tilt.iter().skip(1).map(|r| r.diff_db.abs()).fold(0.0f64, f64::max);
     println!("\nM2 门禁 ① T60 vs Eyring：最差 {worst_t60:.1}%（判据 <15%）{}",
              if worst_t60 < 15.0 { " ✅" } else { " ❌" });
-    println!("M2 门禁 ② 电平口径：**改用 RAC 渲染 IR 作参照**（旧的 3 dB 倾斜判据已作废）");
+    println!("M2 门禁 ② 电平口径：标准参数是 **G（相对自由场 10 m）**，见 rart-core/doc/EVAL01 §4.2");
     println!("   理由：RAC 吃同一份残差给出 +15 dB 上升倾斜，而这个派生公式给出 −7 dB 下降 ⇒ 公式错。");
     println!("   复现：`oracle/rac` 的 rac-levels <bundle>，再跑 rart-spatial 的 tests/level_probe.rs");
     let _ = worst_tilt;
@@ -156,10 +156,10 @@ fn cmd_report(args: &[String]) -> i32 {
 
     println!("=== 报告（{:?}）===", rep.source);
     println!("{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}",
-             "band", "T60 s", "EDT s", "C50 dB", "C80 dB", "D50", "ts ms");
+             "band", "T30 s", "EDT s", "C50 dB", "C80 dB", "D50", "ts ms");
     for m in &rep.bands {
         println!("{:>8.0}{:>10.3}{:>10.3}{:>10.1}{:>10.1}{:>10.3}{:>10.1}",
-                 m.band_hz, m.t60_s, m.edt_s, m.c50_db, m.c80_db, m.d50, m.ts_ms);
+                 m.band_hz, m.t30_s, m.edt_s, m.c50_db, m.c80_db, m.d50, m.ts_ms);
     }
     println!("\n口径: {}", rep.note);
     match serde_json::to_string_pretty(&rep) {

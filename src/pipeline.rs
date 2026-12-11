@@ -225,8 +225,9 @@ pub struct BuildOutcome {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct T60Row {
+    // ⚠️ 字段名沿用 `t60_*` 是历史包袱；**量是 T30**（ISO 3382-1 无 T60）。见 EVAL01 §4.1。
     pub band_hz: f64,
-    /// 最慢模态的 T60（房间可闻衰减长度）
+    /// 最慢模态对应的衰变时间（**T30 近似**，非 ISO 的 EDC 斜率）
     pub t60_modal: f64,
     pub t60_sabine: f64,
     pub t60_eyring: f64,
