@@ -12,6 +12,7 @@ fn main() {
         Some("report") => cmd_report(&args),
         Some("stages") => cmd_stages(),
         Some("build") => cmd_build(&args),
+        Some("eval") => cmd_eval(&args),
         _ => rart_baker::legacy::run(args),
     };
     std::process::exit(code);
@@ -23,6 +24,64 @@ fn cmd_stages() -> i32 {
         println!("  {s}");
     }
     println!("\n老 CLI 的子命令（移植件）用 `--help` 看；本轮新增的是 `gate` 与 `report`。");
+    0
+}
+
+/// `rart-baker eval <dir-or-wav>...`：**按 ISO 3382-1 评估**（BRAS 的标准做法）。
+///
+/// 自动把一组 IR 当成"多个测点"，报**均值 + 空间标准差**。
+fn cmd_eval(args: &[String]) -> i32 {
+    let paths: Vec<String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).cloned().collect();
+    if paths.is_empty() {
+        eprintln!("用法: rart-baker eval <rir.wav | dir>...   （可给多个，按多测点统计）");
+        return 2
+    }
+    // 展开目录下的 *.wav
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for p in &paths {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&pb) {
+                for e in rd.flatten() {
+                    let q = e.path();
+                    if q.extension().map(|x| x.eq_ignore_ascii_case("wav")).unwrap_or(false) { files.push(q) }
+                }
+            }
+        } else { files.push(pb) }
+    }
+    files.sort();
+    if files.is_empty() { eprintln!("❌ 没找到 wav"); return 1 }
+
+    let mut points = Vec::new();
+    for f in &files {
+        let bytes = match std::fs::read(f) { Ok(b) => b, Err(e) => { eprintln!("❌ 读 {}: {e}", f.display()); return 1 } };
+        let w = match rart_baker::wavread::read_wav_mono(&bytes) {
+            Ok(w) => w,
+            Err(e) => { eprintln!("❌ {}: {e}", f.display()); return 1 }
+        };
+        let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        points.push(rart_baker::point_from_ir(&name, &w.mono, w.fs));
+        println!("读入 {name}：{:.2} s @ {:.0} Hz", w.mono.len() as f64 / w.fs, w.fs);
+    }
+
+    let stats = rart_baker::aggregate(&points);
+    println!("\n=== ISO 3382-1 参数（{} 个测点，均值 ± 空间标准差）===", points.len());
+    println!("{:>7}{:>18}{:>18}{:>18}{:>16}{:>12}{:>14}",
+             "band", "T30 s", "EDT s", "C80 dB", "D50", "Ts ms", "G_rel dB");
+    for s in &stats {
+        let f = |mu: f64, sd: f64| if mu.is_finite() { format!("{mu:.2}±{sd:.2}") } else { "—".into() };
+        println!("{:>7.0}{:>18}{:>18}{:>18}{:>16}{:>12}{:>14}",
+                 s.band_hz,
+                 f(s.mean.t30_s, s.std.t30_s),
+                 f(s.mean.edt_s, s.std.edt_s),
+                 f(s.mean.c80_db, s.std.c80_db),
+                 f(s.mean.d50, s.std.d50),
+                 f(s.mean.ts_ms, s.std.ts_ms),
+                 f(s.mean.g_db, s.std.g_db));
+    }
+    println!("\n口径：ISO 3382-1:2009；逐倍频程在该带滤波后的 IR 上计算；T30 = −5…−35 dB 斜率按 60 dB 外推。");
+    println!("⚠️ G 未标定 ⇒ 是**相对值**（相对本场 63 Hz 带），不能与文献的绝对 G 直接比。");
+    println!("⚠️ ISO 3382-1 无 T60 参数；若旧报告写 T60，其实指的是 T30。");
     0
 }
 

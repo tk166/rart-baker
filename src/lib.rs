@@ -22,12 +22,15 @@
 //! 变成可以被 GUI、CI、其他程序调用的库函数。
 
 pub mod error;
+pub mod iso3382;
+pub mod wavread;
 pub mod legacy;
 pub mod pipeline;
 pub mod preflight;
 pub mod report;
 
 pub use error::{BakerError, Stage};
+pub use iso3382::{aggregate, point_from_ir, BandParams, BandStat, PointParams, BANDS as ISO_BANDS};
 pub use preflight::{Finding, Report as PreflightReport, Severity as PreSeverity};
 pub use pipeline::{build, check_bundle, level_tilt, require_ok, t60_vs_analytic,
                    BuildOpts, BuildOutcome, Gate, Severity, T60Row, TiltRow, Verdict};

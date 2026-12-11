@@ -1,5 +1,9 @@
 # rart-baker
 
+> 📄 **文档不放在本仓**：架构、验收标准、排查记录统一在
+> `/Users/tkalpha/prj/261204-space-audio/doc/`（demo 工程）。
+> 本仓只放干净的代码；临时产物/数据集在 `/Users/tkalpha/prj/261208-sa-temp/`。
+
 **RART Baker** —— 空间音频**离线烘焙**：几何预处理 → ART → MoD-ART → 指标报告 → `.sabundle`。
 
 架构见 `rart-core/doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md`。
