@@ -197,6 +197,8 @@ pub struct BuildOpts {
     pub nev: usize,
     /// 延迟量化用的采样率（只影响延迟精度，与物理无关）
     pub fs: f64,
+    /// 短延迟处理策略：`clamp` / `drop`；空串 = 报错（默认，最严格）
+    pub short_delay: String,
 }
 
 impl Default for BuildOpts {
@@ -204,7 +206,7 @@ impl Default for BuildOpts {
         Self {
             mesh: PathBuf::new(), materials_csv: PathBuf::new(),
             out: PathBuf::new(), work: PathBuf::new(),
-            points: 20.0, rays: 500, nev: 6, fs: 2000.0,
+            points: 20.0, rays: 500, nev: 6, fs: 2000.0, short_delay: String::new(),
         }
     }
 }
@@ -271,6 +273,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
         "modart".into(), opts.work.display().to_string(),
         "--nev".into(), opts.nev.to_string(),
         "--fs".into(), opts.fs.to_string(),
+        "--short-delay".into(), opts.short_delay.clone(),
     ])?;
 
     // ⑧ 打包产物
@@ -279,6 +282,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
         "-o".into(), opts.out.display().to_string(),
         "--nev".into(), opts.nev.to_string(),
         "--fs".into(), opts.fs.to_string(),
+        "--short-delay".into(), opts.short_delay.clone(),
     ])?;
 
     let bundle = Bundle::read(&opts.out)
@@ -358,13 +362,21 @@ pub fn t60_vs_analytic(b: &Bundle) -> Vec<T60Row> {
 
     (0..N_BANDS).map(|band| {
         let a = alpha[band].clamp(1e-4, 0.9999);
-        // Sabine：T60 = 0.161 V / (S α)
+        let fc = centers.get(band).copied().unwrap_or(1000.0);
+        // ⚠️⚠️ **口径（raves 的做法，见 tools/raves_fixture/modart_analytic.py）**：
+        // ① Eyring 必须含**空气吸收** `4mV`，否则小屋高频会"凭空偏短"
+        //    （`[实测]` 4 kHz 时 4mV 能占总量的三十几个百分点）；
+        // ② 空气吸收按**频段下边界** `fc/√2` 取，不是中心频率
+        //    （raves `air_absorption_tools.py:139`：`low_boundary = fc/fd`）。
+        //    弄错这一条，4 kHz 会差 ~10%（raves 自己对拍时就踩过，见其脚本头注释）。
+        let f_air = rart_core::phys::air::octave_lower_boundary(fc);
+        let m = rart_core::phys::air::db_per_m_to_m(rart_core::phys::air::db_per_m(f_air, 50.0, 20.0, 101.325));
         let t_sab = if s > 0.0 { 0.161 * v / (s * a) } else { f64::NAN };
-        // Eyring：T60 = 0.161 V / (−S ln(1−α))
-        let t_eyr = if s > 0.0 { 0.161 * v / (-s * (1.0 - a).ln()) } else { f64::NAN };
+        let mut t_eyr = if s > 0.0 { rart_core::phys::analytic::eyring(v, s, a, m) } else { f64::NAN };
+        if !t_eyr.is_finite() { t_eyr = f64::NAN }
         let tm = t_modal[band];
         T60Row {
-            band_hz: centers.get(band).copied().unwrap_or(f64::NAN),
+            band_hz: fc,
             t60_modal: tm,
             t60_sabine: t_sab,
             t60_eyring: t_eyr,

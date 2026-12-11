@@ -44,6 +44,7 @@ fn cmd_build(args: &[String]) -> i32 {
         rays: get("--rays").and_then(|v| v.parse().ok()).unwrap_or(500),
         nev: get("--nev").and_then(|v| v.parse().ok()).unwrap_or(6),
         fs: get("--fs").and_then(|v| v.parse().ok()).unwrap_or(2000.0),
+        short_delay: get("--short-delay").unwrap_or("").to_string(),
     };
     println!("=== 一键烘焙 ===");
     let t0 = std::time::Instant::now();
