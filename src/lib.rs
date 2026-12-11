@@ -21,6 +21,7 @@
 //! 新骨架（`pipeline` / `report` / `error`）是**增量**：它把"判据"从 CLI 里抽出来，
 //! 变成可以被 GUI、CI、其他程序调用的库函数。
 
+pub mod echo;
 pub mod error;
 pub mod iso3382;
 pub mod omni;

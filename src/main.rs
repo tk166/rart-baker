@@ -13,6 +13,7 @@ fn main() {
         Some("stages") => cmd_stages(),
         Some("build") => cmd_build(&args),
         Some("eval") => cmd_eval(&args),
+        Some("echo") => cmd_echo(&args),
         Some("compare") => cmd_compare(&args),
         Some("sim-rs") => cmd_sim_rs(&args),
         _ => rart_baker::legacy::run(args),
@@ -26,6 +27,54 @@ fn cmd_stages() -> i32 {
         println!("  {s}");
     }
     println!("\n老 CLI 的子命令（移植件）用 `--help` 看；本轮新增的是 `gate` 与 `report`。");
+    0
+}
+
+/// `rart-baker echo <meas.wav> <sim.wav> --expect <ms>[,<ms>...]`：**反射图样对比**。
+///
+/// RS 类自由场场景的正确判据：逐个反射的**到达时间**与**相对电平**。
+fn cmd_echo(args: &[String]) -> i32 {
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).map(String::as_str));
+    let (Some(mp), Some(sp)) = (args.get(1), args.get(2)) else {
+        eprintln!("用法: rart-baker echo <实测.wav> <仿真.wav> [--expect 22.1] [--tol 2.0] [--sim-ch 3]");
+        return 2
+    };
+    let tol: f64 = get("--tol").and_then(|v| v.parse().ok()).unwrap_or(2.0);
+    let expect: Vec<f64> = get("--expect").map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![22.1]);
+    let sim_ch: Option<usize> = get("--sim-ch").and_then(|v| v.parse().ok());
+
+    let read = |p: &str, ch: Option<usize>| -> Option<(f64, Vec<f64>)> {
+        let b = std::fs::read(p).ok()?;
+        let w = rart_baker::wavread::read_wav_mono(&b).ok()?;
+        // 需要原声道：再解一次
+        let _ = &w;
+        let raw = rart_baker::wavread::read_wav_mono(&b).ok()?;
+        Some((raw.fs, ch.map(|c| raw.channels.get(c).cloned().unwrap_or_default()).unwrap_or(raw.mono)))
+    };
+    let Some((fm, m)) = read(mp, None) else { eprintln!("❌ 读 {mp}"); return 1 };
+    let Some((fs_, s)) = read(sp, sim_ch) else { eprintln!("❌ 读 {sp}"); return 1 };
+
+    let dm = rart_baker::echo::direct_peak(&m, fm);
+    let ds = rart_baker::echo::direct_peak(&s, fs_);
+    println!("{:<10}{:>20}{:>20}{:>22}", "反射", "实测 t(ms) / dB", "仿真 t(ms) / dB", "Δ t(ms) / Δ dB");
+    if let (Some(a), Some(b)) = (dm, ds) {
+        println!("{:<10}{:>20}{:>20}{:>22}", "直达",
+            format!("{:.2} / {:.1}", a.t_ms, a.level_db), format!("{:.2} / {:.1}", b.t_ms, b.level_db),
+            format!("{:+.2} / {:+.1}", b.t_ms - a.t_ms, b.level_db - a.level_db));
+    }
+    for &te in &expect {
+        let a = rart_baker::echo::echo_peak(&m, fm, te, tol);
+        let b = rart_baker::echo::echo_peak(&s, fs_, te, tol);
+        match (a, b) {
+            (Some(a), Some(b)) => println!("{:<10}{:>20}{:>20}{:>22}",
+                format!("@{te}"),
+                format!("{:.2} / {:+.1}", a.t_ms, a.level_db), format!("{:.2} / {:+.1}", b.t_ms, b.level_db),
+                format!("{:+.2} / {:+.1}", b.t_ms - a.t_ms, b.level_db - a.level_db)),
+            _ => println!("{:<10}（±{tol} ms 内没找到峰）", format!("@{te}")),
+        }
+    }
+    println!("\n口径：1 ms RMS 包络峰，电平相对**直达**；反射按几何预期时间定位（不用「第 2 强峰」，那会把旁瓣认成反射）。");
     0
 }
 
