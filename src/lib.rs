@@ -12,7 +12,8 @@
 //! | 产物门禁（`gate`）| ✅ 新增，7 条判据 |
 //! | 指标报告（`report`）| ✅ 新增，ISO 3382-1 主体 |
 //! | 建模 GUI / 3D 预览 | ❌ 未做（`PLAN21 §3.2`，M4）|
-//! | 一键流水线（把 `cmd_*` 拆成 `pipeline` 的步骤）| ❌ 待做（现在是整块 CLI）|
+//! | **一键流水线** `build`（ART → 模态 → 产物 → 门禁 → 报告）| ✅ `pipeline::build` |
+//! | 类型化步骤（把 `cmd_*` 拆成带结构参数的库函数）| ❌ 待做（现在是编排老 CLI 子命令）|
 //!
 //! # 为什么先移植而不是重写
 //!
@@ -26,7 +27,8 @@ pub mod pipeline;
 pub mod report;
 
 pub use error::{BakerError, Stage};
-pub use pipeline::{check_bundle, require_ok, Gate, Severity, Verdict};
+pub use pipeline::{build, check_bundle, level_tilt, require_ok, t60_vs_analytic,
+                   BuildOpts, BuildOutcome, Gate, Severity, T60Row, TiltRow, Verdict};
 pub use report::{BakeReport, BandMetric, Source};
 
 /// 默认的 6 个倍频程中心（与 `rart-core` 的分带一致）。

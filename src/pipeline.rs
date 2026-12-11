@@ -172,3 +172,234 @@ pub fn require_ok(b: &Bundle) -> Result<Verdict, BakerError> {
     }
     Ok(v)
 }
+
+// ─────────────────────────────────────────────────────────────
+// M2 一键流水线 + 独立方法对拍
+// ─────────────────────────────────────────────────────────────
+
+use std::path::{Path, PathBuf};
+
+/// 一键烘焙的输入参数。
+#[derive(Debug, Clone)]
+pub struct BuildOpts {
+    pub mesh: PathBuf,
+    /// raves 格式材质表（首行 `Frequencies,...`，每材质两行：α 与 s）
+    pub materials_csv: PathBuf,
+    /// 最终产物目录
+    pub out: PathBuf,
+    /// 中间产物（raves 格式）目录；可复用（ART 很贵，别每次都重算）
+    pub work: PathBuf,
+    /// ART 采样：点/m²
+    pub points: f64,
+    /// ART 采样：射线/半球
+    pub rays: usize,
+    /// 每带极点个数
+    pub nev: usize,
+    /// 延迟量化用的采样率（只影响延迟精度，与物理无关）
+    pub fs: f64,
+}
+
+impl Default for BuildOpts {
+    fn default() -> Self {
+        Self {
+            mesh: PathBuf::new(), materials_csv: PathBuf::new(),
+            out: PathBuf::new(), work: PathBuf::new(),
+            points: 20.0, rays: 500, nev: 6, fs: 2000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildOutcome {
+    pub bundle: Bundle,
+    pub verdict: Verdict,
+    /// 逐带 T60：模态（产物）vs Sabine vs Eyring（独立方法）
+    pub t60: Vec<T60Row>,
+    /// 逐带电平倾斜对照（`PLAN18 §21.8`）
+    pub tilt: Vec<TiltRow>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct T60Row {
+    pub band_hz: f64,
+    /// 最慢模态的 T60（房间可闻衰减长度）
+    pub t60_modal: f64,
+    pub t60_sabine: f64,
+    pub t60_eyring: f64,
+    /// 相对 Eyring 的偏差（%）；`ART 的扩散场极限 = Eyring`，所以拿 Eyring 当参照
+    pub err_vs_eyring_pct: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TiltRow {
+    pub band_hz: f64,
+    /// 模态残差给出的逐带电平（相对第 1 带，dB）
+    pub modal_db: f64,
+    /// 扩散场公式给出的逐带电平（相对第 1 带，dB）
+    pub diffuse_db: f64,
+    pub diff_db: f64,
+}
+
+/// 一键烘焙：几何 → ART → 模态 → 产物 → 门禁 → 报告。
+///
+/// # 为什么内部还是调老 CLI 的三个子命令
+///
+/// `art` / `modart` / `bake` 各自 100~270 行、且已充分验证（含 GPU、采样器对比、
+/// 停止策略等分支）。把它们**整体**重写成库函数是一次高风险大改，收益只是"少一层 argv"。
+/// ⇒ 本轮先做**编排 + 门禁 + 独立对拍**（这是 M2 真正缺的东西），
+/// 把"拆成类型化步骤"留作后续（见 `doc/M2.md` 的待办）。
+///
+/// ⚠️ 阶段归属是**刻意**的：失败时能直接说出卡在第几步（老 CLI 的立身之本）。
+pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
+    if !opts.mesh.exists() {
+        return Err(BakerError::new(Stage::Load, format!("找不到 {}", opts.mesh.display())));
+    }
+    std::fs::create_dir_all(&opts.work)
+        .map_err(|e| BakerError::new(Stage::Prep, format!("建 {} 失败: {e}", opts.work.display())))?;
+
+    // ④ ART 积分（最贵的一步：鞋盒 6 patch 约 2 s，真实房间分钟级）
+    run_cli(Stage::Integrate, &[
+        "art".into(), opts.mesh.display().to_string(),
+        "--materials".into(), opts.materials_csv.display().to_string(),
+        "-o".into(), opts.work.display().to_string(),
+        "--points".into(), opts.points.to_string(),
+        "--rays".into(), opts.rays.to_string(),
+    ])?;
+
+    // ⑤ MoD-ART 模态分解
+    run_cli(Stage::Modal, &[
+        "modart".into(), opts.work.display().to_string(),
+        "--nev".into(), opts.nev.to_string(),
+        "--fs".into(), opts.fs.to_string(),
+    ])?;
+
+    // ⑧ 打包产物
+    run_cli(Stage::Package, &[
+        "bake".into(), opts.work.display().to_string(),
+        "-o".into(), opts.out.display().to_string(),
+        "--nev".into(), opts.nev.to_string(),
+        "--fs".into(), opts.fs.to_string(),
+    ])?;
+
+    let bundle = Bundle::read(&opts.out)
+        .map_err(|e| BakerError::new(Stage::Package, format!("读回产物失败: {e}")))?;
+
+    // 门禁 + 两条独立对拍
+    let verdict = check_bundle(&bundle);
+    if let Some(g) = verdict.errors().next() {
+        return Err(BakerError::new(g.step, format!("门禁 `{}` 不通过：{}", g.check, g.detail)));
+    }
+    let t60 = t60_vs_analytic(&bundle);
+    let tilt = level_tilt(&bundle, opts.fs);
+    Ok(BuildOutcome { bundle, verdict, t60, tilt })
+}
+
+fn run_cli(stage: Stage, args: &[String]) -> Result<(), BakerError> {
+    let code = crate::legacy::run(args.to_vec());
+    if code != 0 {
+        return Err(BakerError::new(stage, format!("老 CLI `{}` 退出码 {code}", args[0])));
+    }
+    Ok(())
+}
+
+/// 逐带平均吸声系数（面积加权）。
+fn mean_alpha(b: &Bundle) -> [f64; rart_core::room::absorption::N_BANDS] {
+    use rart_core::room::absorption::N_BANDS;
+    let mut out = [0.0f64; N_BANDS];
+    let names: Vec<String> = b.materials.materials.keys().cloned().collect();
+    let n_tri = b.geometry.num_triangles();
+    let mut area = vec![0.0f64; names.len()];
+    let mut total = 0.0f64;
+    for t in 0..n_tri {
+        let Some([i, j, k]) = b.geometry.triangles.get(t * 3..t * 3 + 3).map(|s| [s[0], s[1], s[2]]) else { continue };
+        let v = |idx: u32| -> [f64; 3] {
+            let o = idx as usize * 3;
+            [b.geometry.vertices[o] as f64, b.geometry.vertices[o + 1] as f64, b.geometry.vertices[o + 2] as f64]
+        };
+        let (a, bb, c) = (v(i), v(j), v(k));
+        let e1 = [bb[0] - a[0], bb[1] - a[1], bb[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let ar = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        let mi = b.geometry.material_ids.get(t).copied().unwrap_or(0) as usize;
+        if mi < area.len() { area[mi] += ar }
+        total += ar;
+    }
+    for (mi, name) in names.iter().enumerate() {
+        let Some(m) = b.materials.materials.get(name) else { continue };
+        for band in 0..N_BANDS {
+            out[band] += m.absorption.get(band).copied().unwrap_or(0.0) * area[mi];
+        }
+    }
+    if total > 0.0 { for v in out.iter_mut() { *v /= total } }
+    out
+}
+
+/// 逐带 T60：模态（产物）vs **Sabine** vs **Eyring**。
+///
+/// # 为什么把 Eyring 当主参照
+///
+/// `[实测·既有结论]` **ART 的扩散场极限等于 Eyring，不是 Sabine**
+/// （用 Sabine 当参照会误判：ART/Sabine 从 0.99 掉到 0.58，而 ART/Eyring 稳定在 1.001）。
+/// ⇒ 判据必须是 "vs Eyring"，否则**会把正确的实现判成错的**。
+pub fn t60_vs_analytic(b: &Bundle) -> Vec<T60Row> {
+    use rart_core::room::absorption::N_BANDS;
+    let alpha = mean_alpha(b);
+    let v = b.topology.volume_m3;
+    let s = b.topology.surface_m2;
+    let pairs: Vec<(usize, f64)> = b.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect();
+    // ⚠️ `[实测]` 用**调和平均**（`t_pole`）会低估到 −82%：一个带里多数模态很短（0.07~0.09 s），
+    // 调和平均被它们主导；而房间能听到的衰减由**最慢模态**决定 ⇒ 用 `t_slow`。
+    // 鞋盒实测：调和平均 0.088 s（−82%）、最慢 0.444 s（vs Eyring 0.504 ⇒ −12%）✓
+    let (_, t_modal, _) = rart_core::render::late::pole_t60_bands(&pairs, N_BANDS);
+    let centers: Vec<f64> = if b.materials.band_centers_hz.is_empty() {
+        vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
+    } else { b.materials.band_centers_hz.clone() };
+
+    (0..N_BANDS).map(|band| {
+        let a = alpha[band].clamp(1e-4, 0.9999);
+        // Sabine：T60 = 0.161 V / (S α)
+        let t_sab = if s > 0.0 { 0.161 * v / (s * a) } else { f64::NAN };
+        // Eyring：T60 = 0.161 V / (−S ln(1−α))
+        let t_eyr = if s > 0.0 { 0.161 * v / (-s * (1.0 - a).ln()) } else { f64::NAN };
+        let tm = t_modal[band];
+        T60Row {
+            band_hz: centers.get(band).copied().unwrap_or(f64::NAN),
+            t60_modal: tm,
+            t60_sabine: t_sab,
+            t60_eyring: t_eyr,
+            err_vs_eyring_pct: if t_eyr.is_finite() && t_eyr > 0.0 && tm.is_finite() {
+                (tm - t_eyr) / t_eyr * 100.0
+            } else { f64::NAN },
+        }
+    }).collect()
+}
+
+/// **`PLAN18 §21.8` 的逐带倾斜对照**：模态残差 vs 扩散场公式。
+///
+/// 绝对电平差一个源标定常数（比不了），但**带与带的比值**不受任何全局常数影响
+/// ⇒ 倾斜对上才说明量级可信。这是 M2 里唯一能拿产物直接验的能量判据。
+pub fn level_tilt(b: &Bundle, fs: f64) -> Vec<TiltRow> {
+    use rart_core::room::absorption::N_BANDS;
+    let (modal, _) = rart_core::late::pole_bands_from_bundle(&b.poles, N_BANDS, fs);
+    let alpha = mean_alpha(b);
+    let s = b.topology.surface_m2;
+    let centers: Vec<f64> = if b.materials.band_centers_hz.is_empty() {
+        vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
+    } else { b.materials.band_centers_hz.clone() };
+    // 扩散场：|P|² = ω² / (π A)，A = Σ α S
+    let diffuse: Vec<f64> = (0..N_BANDS).map(|band| {
+        let fc = centers.get(band).copied().unwrap_or(1000.0);
+        let a = (alpha[band] * s).max(1e-12);
+        rart_core::late::diffuse_pressure_sq(2.0 * std::f64::consts::PI * fc, a)
+    }).collect();
+    let db = |x: f64| 10.0 * x.max(1e-30).log10();
+    let m0 = db(modal[0]);
+    let d0 = db(diffuse[0]);
+    (0..N_BANDS).map(|band| {
+        let md = db(modal[band]) - m0;
+        let dd = db(diffuse[band]) - d0;
+        TiltRow { band_hz: centers.get(band).copied().unwrap_or(f64::NAN),
+                  modal_db: md, diffuse_db: dd, diff_db: md - dd }
+    }).collect()
+}

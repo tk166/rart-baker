@@ -961,7 +961,10 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
             nonmanifold_edges: rart_core::prep::repair::count_nonmanifold_edges(&mesh),
             degenerate_triangles: 0,
             surface_m2: mesh.surface_area(),
-            volume_m3: 0.0,
+            // ⚠️ `[既有缺口，2026-12-11 修]` 这里原来写死 `0.0`。后果：产物没有体积，
+            // 下游一切"逐带 T60 / 电平 / Sabine/Eyring 对拍"都只能算 0，
+            // 而且**不报错**（0 是个合法数字）。朝内法向会让有符号体积为负 ⇒ 取绝对值。
+            volume_m3: mesh.volume().abs(),
             normals_inward: mesh.check_normals_inward().is_inward(),
             mean_absorption: vec![],
         },
