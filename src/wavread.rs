@@ -4,7 +4,7 @@
 //! 两份并存是暂时的：正解是抽一个 `rart-audio-io` 小 crate，
 //! 但 Baker 不该依赖运行时 app ⇒ 先各留一份，等第三个使用者出现再合并。
 
-pub struct Wav { pub fs: f64, pub mono: Vec<f64> }
+pub struct Wav { pub fs: f64, pub mono: Vec<f64>, pub channels: Vec<Vec<f64>> }
 
 fn u32le(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o+1], b[o+2], b[o+3]]) }
 fn u16le(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o+1]]) }
@@ -34,6 +34,7 @@ pub fn read_wav_mono(bytes: &[u8]) -> Result<Wav, String> {
     let bps = bits / 8;
     if bps == 0 { return Err("位深 0".into()) }
     let frames = len / (bps * ch);
+    let mut channels: Vec<Vec<f64>> = vec![Vec::with_capacity(frames); ch];
     let mut mono = Vec::with_capacity(frames);
     for f in 0..frames {
         let mut acc = 0.0f64;
@@ -47,8 +48,9 @@ pub fn read_wav_mono(bytes: &[u8]) -> Result<Wav, String> {
                 (t, b) => return Err(format!("不支持 tag={t} bits={b}")),
             };
             acc += v;
+            channels[c].push(v);
         }
         mono.push(acc / ch as f64);
     }
-    Ok(Wav { fs, mono })
+    Ok(Wav { fs, mono, channels })
 }

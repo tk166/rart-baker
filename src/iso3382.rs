@@ -85,6 +85,29 @@ pub fn point_from_ir(name: &str, ir: &[f64], fs: f64) -> PointParams {
     PointParams { name: name.to_string(), bands }
 }
 
+/// 从**逐带 IR**（每带一条独立 IR，已含该带系数）直接算参数。
+///
+/// 用于自由场/板阵列类仿真（`rart-baker sim-rs` 输出 6 声道，第 i 声道 = 第 i 带）。
+/// ⚠️ 与实测侧的口径差：实测是先宽带再逐带滤波，这里是逐带合成 —— GA 的常规做法，
+/// 对脉冲序列的时域参数影响可忽略，但不是数学等价（见 `omni.rs` 文档）。
+pub fn point_from_band_irs(name: &str, band_irs: &[Vec<f64>], fs: f64) -> PointParams {
+    let bands = BANDS.iter().enumerate().map(|(i, &fc)| {
+        let x = band_irs.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+        BandParams {
+            band_hz: fc,
+            t30_s: if x.is_empty() { f64::NAN } else { m::t30(x, fs) },
+            t20_s: if x.is_empty() { f64::NAN } else { m::t20(x, fs) },
+            edt_s: if x.is_empty() { f64::NAN } else { m::edt(x, fs) },
+            c50_db: if x.is_empty() { f64::NAN } else { m::c50(x, fs) },
+            c80_db: if x.is_empty() { f64::NAN } else { m::c80(x, fs) },
+            d50: if x.is_empty() { f64::NAN } else { m::d50(x, fs) },
+            ts_ms: if x.is_empty() { f64::NAN } else { m::centre_time(x, fs) * 1e3 },
+            g_db: if x.is_empty() { 0.0 } else { 10.0 * energy(x).max(1e-30).log10() },
+        }
+    }).collect();
+    PointParams { name: name.to_string(), bands }
+}
+
 fn energy(x: &[f64]) -> f64 { x.iter().map(|v| v * v).sum() }
 
 /// 多测点聚合：均值 + 空间标准差（BRAS / 商业验证报告的统计口径）。

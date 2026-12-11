@@ -327,6 +327,8 @@ fn load_prep_mesh(path: &Path) -> Result<rart_core::room::prep::Mesh, String> {
     crate::legacy::load_mesh_for_preflight(path)
 }
 
+pub fn load_materials_csv_public(path: &Path) -> Result<rart_core::bundle::Materials, String> { load_materials_csv(path) }
+
 fn load_materials_csv(path: &Path) -> Result<rart_core::bundle::Materials, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());

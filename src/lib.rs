@@ -23,6 +23,7 @@
 
 pub mod error;
 pub mod iso3382;
+pub mod omni;
 pub mod wavread;
 pub mod legacy;
 pub mod pipeline;
@@ -30,11 +31,16 @@ pub mod preflight;
 pub mod report;
 
 pub use error::{BakerError, Stage};
-pub use iso3382::{aggregate, point_from_ir, BandParams, BandStat, PointParams, BANDS as ISO_BANDS};
+pub use iso3382::{aggregate, point_from_band_irs, point_from_ir, BandParams, BandStat, PointParams, BANDS as ISO_BANDS};
 pub use preflight::{Finding, Report as PreflightReport, Severity as PreSeverity};
 pub use pipeline::{build, check_bundle, level_tilt, require_ok, t60_vs_analytic,
                    BuildOpts, BuildOutcome, Gate, Severity, T60Row, TiltRow, Verdict};
 pub use report::{BakeReport, BandMetric, Source};
+
+/// 给 CLI 用的材质表读取入口（复用 pipeline 里的实现）。
+pub fn load_materials_csv_pub(path: &std::path::Path) -> Result<rart_core::bundle::Materials, String> {
+    crate::pipeline::load_materials_csv_public(path)
+}
 
 /// 默认的 6 个倍频程中心（与 `rart-core` 的分带一致）。
 pub const DEFAULT_BANDS_HZ: [f64; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];

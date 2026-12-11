@@ -13,6 +13,8 @@ fn main() {
         Some("stages") => cmd_stages(),
         Some("build") => cmd_build(&args),
         Some("eval") => cmd_eval(&args),
+        Some("compare") => cmd_compare(&args),
+        Some("sim-rs") => cmd_sim_rs(&args),
         _ => rart_baker::legacy::run(args),
     };
     std::process::exit(code);
@@ -25,6 +27,128 @@ fn cmd_stages() -> i32 {
     }
     println!("\n老 CLI 的子命令（移植件）用 `--help` 看；本轮新增的是 `gate` 与 `report`。");
     0
+}
+
+/// `rart-baker compare <measured_dir> <sim.wav>`：**实测 vs 仿真**，按 ISO 3382-1 并排。
+///
+/// 这是"打通"的核心：两边用**同一套参数定义**、同一套逐带口径，直接给偏差表。
+fn cmd_compare(args: &[String]) -> i32 {
+    let (Some(dir), Some(sim)) = (args.get(1), args.get(2)) else {
+        eprintln!("用法: rart-baker compare <实测 IR 目录> <仿真 IR wav>"); return 2
+    };
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir).ok()
+        .into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("wav")).unwrap_or(false))
+        .collect();
+    files.sort();
+    if files.is_empty() { eprintln!("❌ {dir} 里没有 wav"); return 1 }
+
+    let mut meas = Vec::new();
+    for f in &files {
+        let Ok(b) = std::fs::read(f) else { continue };
+        if let Ok(w) = rart_baker::wavread::read_wav_mono(&b) {
+            meas.push(rart_baker::point_from_ir(&f.file_name().unwrap().to_string_lossy(), &w.mono, w.fs));
+        }
+    }
+    let Ok(bytes) = std::fs::read(sim) else { eprintln!("❌ 读 {sim} 失败"); return 1 };
+    let Ok(sw) = rart_baker::wavread::read_wav_mono(&bytes) else { eprintln!("❌ 解析 {sim} 失败"); return 1 };
+    let sim_p = if sw.channels.len() >= 6 {
+        rart_baker::point_from_band_irs("sim(逐带)", &sw.channels, sw.fs)
+    } else {
+        rart_baker::point_from_ir("sim", &sw.mono, sw.fs)
+    };
+
+    let mst = rart_baker::aggregate(&meas);
+    println!("实测 {} 个测点（均值 ± 空间标准差）  vs  仿真 1 条", meas.len());
+    println!("{:>7}{:>20}{:>16}{:>10}   {:>20}{:>16}{:>10}", "band", "实测 T30", "仿真 T30", "差", "实测 C80", "仿真 C80", "差");
+    for (i, m) in mst.iter().enumerate() {
+        let s = &sim_p.bands[i];
+        println!("{:>7.0}{:>20}{:>16}{:>10.2}   {:>20}{:>16}{:>10.2}",
+            m.band_hz,
+            format!("{:.2}±{:.2}", m.mean.t30_s, m.std.t30_s), format!("{:.2}", s.t30_s),
+            s.t30_s - m.mean.t30_s,
+            format!("{:.1}±{:.1}", m.mean.c80_db, m.std.c80_db), format!("{:.1}", s.c80_db),
+            s.c80_db - m.mean.c80_db);
+    }
+    println!("\n{:>7}{:>16}{:>16}{:>10}{:>14}{:>14}", "band", "实测 D50", "仿真 D50", "", "实测 Ts ms", "仿真 Ts ms");
+    for (i, m) in mst.iter().enumerate() {
+        let s = &sim_p.bands[i];
+        println!("{:>7.0}{:>16}{:>16}{:>10}{:>14}{:>14}", m.band_hz,
+            format!("{:.2}", m.mean.d50), format!("{:.2}", s.d50), "",
+            format!("{:.1}", m.mean.ts_ms), format!("{:.1}", s.ts_ms));
+    }
+    println!("\n口径：ISO 3382-1（T30/EDT/C80/D50/Ts 对整体电平不敏感 ⇒ 不需要声源标定）。G 需标定，未比。");
+    0
+}
+
+/// `rart-baker sim-rs <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z -o out.wav`
+///
+/// 自由场/板阵列类场景（BRAS RS 系列）用：**直达 + 一阶镜像**，全向接收。
+fn cmd_sim_rs(args: &[String]) -> i32 {
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).map(String::as_str));
+    let p3 = |s: &str| -> Option<[f64; 3]> {
+        let t: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (t.len() == 3).then(|| [t[0], t[1], t[2]])
+    };
+    let (Some(mesh), Some(mats), Some(src), Some(rcv), Some(out)) =
+        (args.get(1), get("--materials"), get("--src"), get("--rcv"), get("-o")) else {
+        eprintln!("用法: rart-baker sim-rs <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z -o out.wav");
+        return 2
+    };
+    let (Some(src), Some(rcv)) = (p3(src), p3(rcv)) else { eprintln!("❌ 坐标格式应是 x,y,z"); return 2 };
+    let fs: f64 = get("--fs").and_then(|v| v.parse().ok()).unwrap_or(48000.0);
+    let dur: f64 = get("--duration").and_then(|v| v.parse().ok()).unwrap_or(0.5);
+
+    let m = match rart_core::geom::obj::load_obj(std::path::Path::new(mesh)) {
+        Ok(m) => m, Err(e) => { eprintln!("❌ 读 OBJ: {e}"); return 1 }
+    };
+    let mats_obj = match rart_baker::load_materials_csv_pub(std::path::Path::new(mats)) {
+        Ok(x) => x, Err(e) => { eprintln!("❌ {e}"); return 1 }
+    };
+    let names: Vec<String> = mats_obj.materials.keys().cloned().collect();
+    let alpha: Vec<[f64; 6]> = names.iter().map(|n| {
+        let mm = &mats_obj.materials[n];
+        let mut r = [0.0; 6];
+        for b in 0..6 { r[b] = mm.absorption.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
+        r
+    }).collect();
+    let scatter: Vec<[f64; 6]> = names.iter().map(|n| {
+        let mm = &mats_obj.materials[n];
+        let mut r = [0.0; 6];
+        for b in 0..6 { r[b] = mm.scattering.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
+        r
+    }).collect();
+    let ab = rart_core::room::absorption::Absorber::new(names, alpha).with_scatter(scatter);
+
+    let ir = rart_baker::omni::simulate(&m, &ab, src, rcv, fs, dur);
+    println!("平面组/一阶反射 {} 条，直达 {:.2} ms", ir.n_early, ir.direct_s * 1e3);
+    // 逐带 IR 直接写进 WAV（比较时按带独立算参）
+    let mut chans: Vec<Vec<f32>> = Vec::new();
+    for b in &ir.bands { chans.push(b.iter().map(|v| *v as f32).collect()) }
+    let out_a = rart_spatial_wav(&chans, fs);
+    match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}（6 声道 = 6 个倍频程）"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
+}
+
+/// 极简 32-bit float WAV 写（多声道）。
+fn rart_spatial_wav(chans: &[Vec<f32>], fs: f64) -> Vec<u8> {
+    let ch = chans.len().max(1);
+    let frames = chans.first().map_or(0, |c| c.len());
+    let data_len = frames * ch * 4;
+    let mut o = Vec::with_capacity(44 + data_len);
+    o.extend_from_slice(b"RIFF"); o.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    o.extend_from_slice(b"WAVEfmt "); o.extend_from_slice(&16u32.to_le_bytes());
+    o.extend_from_slice(&3u16.to_le_bytes());          // IEEE float
+    o.extend_from_slice(&(ch as u16).to_le_bytes());
+    o.extend_from_slice(&(fs as u32).to_le_bytes());
+    o.extend_from_slice(&((fs as u32) * ch as u32 * 4).to_le_bytes());
+    o.extend_from_slice(&((ch * 4) as u16).to_le_bytes());
+    o.extend_from_slice(&32u16.to_le_bytes());
+    o.extend_from_slice(b"data"); o.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for f in 0..frames { for c in 0..ch {
+        let v = chans.get(c).and_then(|x| x.get(f)).copied().unwrap_or(0.0);
+        o.extend_from_slice(&v.to_le_bytes());
+    }}
+    o
 }
 
 /// `rart-baker eval <dir-or-wav>...`：**按 ISO 3382-1 评估**（BRAS 的标准做法）。
