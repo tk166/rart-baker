@@ -179,7 +179,12 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     };
     let aim = get("--aim").and_then(p3).unwrap_or([1.0, 0.0, 0.0]);
     if !dir.is_omni() { println!("声源指向性：{}，朝向 {:?}", dir.source, aim) }
-    let ir = rart_baker::omni::simulate_dir(&m, &ab, src, rcv, fs, dur, &dir, aim);
+    let min_excess: Option<f64> = get("--diffraction").and_then(|v| v.parse().ok());
+    let ir = match min_excess {
+        Some(mx) => rart_baker::omni::simulate_dir_diff(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
+        None => rart_baker::omni::simulate_dir(&m, &ab, src, rcv, fs, dur, &dir, aim),
+    };
+    if ir.n_diffr > 0 { println!("一阶衍射 tap：{} 条（min excess {} m）", ir.n_diffr, min_excess.unwrap_or(0.0)) }
     println!("平面组/一阶反射 {} 条，直达 {:.2} ms", ir.n_early, ir.direct_s * 1e3);
     // 逐带 IR 直接写进 WAV（比较时按带独立算参）
     let mut chans: Vec<Vec<f32>> = Vec::new();
