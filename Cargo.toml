@@ -1,0 +1,18 @@
+[package]
+name = "rart-baker"
+version = "0.1.0"
+edition = "2021"
+description = "RART Baker —— 空间音频离线烘焙：几何预处理 / ART / MoD-ART / 指标报告 / 产物打包"
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "rart-baker"
+path = "src/main.rs"
+
+[dependencies]
+# ⚠️ 现在是 **path 依赖**：三个仓都还没有远端，submodule 无从谈起。
+#    等 `rart-core` 推上远端后，改成 `git submodule` + tag 固定（`PLAN21 §1.1`）。
+rart-core = { path = "../261211-rart-core", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

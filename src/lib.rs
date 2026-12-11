@@ -1,0 +1,33 @@
+//! # RART Baker
+//!
+//! 空间音频**离线烘焙**：几何预处理 → ART → MoD-ART → 指标报告 → `.sabundle`。
+//!
+//! 架构见 `rart-core` 仓的 `doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md`。
+//!
+//! # 现状（M2 骨架）
+//!
+//! | 能力 | 状态 |
+//! |---|---|
+//! | 老 CLI 的 16 个子命令（`inspect` / `repair` / `art` / `modart` / `bake` / `verify` …）| ✅ **整块移植复用**（`src/legacy.rs`，零逻辑改动）|
+//! | 产物门禁（`gate`）| ✅ 新增，7 条判据 |
+//! | 指标报告（`report`）| ✅ 新增，ISO 3382-1 主体 |
+//! | 建模 GUI / 3D 预览 | ❌ 未做（`PLAN21 §3.2`，M4）|
+//! | 一键流水线（把 `cmd_*` 拆成 `pipeline` 的步骤）| ❌ 待做（现在是整块 CLI）|
+//!
+//! # 为什么先移植而不是重写
+//!
+//! 老 CLI 是"每步一个独立关卡"的产物，逻辑已验证；重写只会引入回归。
+//! 新骨架（`pipeline` / `report` / `error`）是**增量**：它把"判据"从 CLI 里抽出来，
+//! 变成可以被 GUI、CI、其他程序调用的库函数。
+
+pub mod error;
+pub mod legacy;
+pub mod pipeline;
+pub mod report;
+
+pub use error::{BakerError, Stage};
+pub use pipeline::{check_bundle, require_ok, Gate, Severity, Verdict};
+pub use report::{BakeReport, BandMetric, Source};
+
+/// 默认的 6 个倍频程中心（与 `rart-core` 的分带一致）。
+pub const DEFAULT_BANDS_HZ: [f64; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
