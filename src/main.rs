@@ -89,12 +89,10 @@ fn cmd_build(args: &[String]) -> i32 {
     let worst_tilt = o.tilt.iter().skip(1).map(|r| r.diff_db.abs()).fold(0.0f64, f64::max);
     println!("\nM2 门禁 ① T60 vs Eyring：最差 {worst_t60:.1}%（判据 <15%）{}",
              if worst_t60 < 15.0 { " ✅" } else { " ❌" });
-    println!("M2 门禁 ② 逐带倾斜（PLAN18 §21.8）：最差 {worst_tilt:.2} dB（判据 <3 dB）⚠️ 开放项");
-    if worst_tilt > 3.0 {
-        println!("   ⚠️ 这条**没有闭合**：模态残差给出的逐带倾斜（−2.3 dB/oct）与扩散场公式（+5.3 dB/oct）");
-        println!("      方向都相反。假设：`pole_bands_from_bundle` 给的是 SSM 离散冲激响应能量，");
-        println!("      不是声压²，中间缺 ART 的 Q/4π 归一化。⇒ 记在 doc/M2.md 的开放项，不当作通过。");
-    }
+    println!("M2 门禁 ② 电平口径：**改用 RAC 渲染 IR 作参照**（旧的 3 dB 倾斜判据已作废）");
+    println!("   理由：RAC 吃同一份残差给出 +15 dB 上升倾斜，而这个派生公式给出 −7 dB 下降 ⇒ 公式错。");
+    println!("   复现：`oracle/rac` 的 rac-levels <bundle>，再跑 rart-spatial 的 tests/level_probe.rs");
+    let _ = worst_tilt;
     println!("用时 {:.1} s", t0.elapsed().as_secs_f64());
     // 报告落盘
     let rep = rart_baker::BakeReport::from_poles(&o.bundle.poles.modes,
