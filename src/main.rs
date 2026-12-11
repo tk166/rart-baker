@@ -120,7 +120,17 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     }).collect();
     let ab = rart_core::room::absorption::Absorber::new(names, alpha).with_scatter(scatter);
 
-    let ir = rart_baker::omni::simulate(&m, &ab, src, rcv, fs, dur);
+    let dir = match get("--directivity") {
+        Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string())
+            .and_then(|t| rart_core::render::directivity::Directivity::from_json(&t)) {
+            Ok(d) => d,
+            Err(e) => { eprintln!("❌ 读指向性: {e}"); return 1 }
+        },
+        None => rart_core::render::directivity::Directivity::omni(),
+    };
+    let aim = get("--aim").and_then(p3).unwrap_or([1.0, 0.0, 0.0]);
+    if !dir.is_omni() { println!("声源指向性：{}，朝向 {:?}", dir.source, aim) }
+    let ir = rart_baker::omni::simulate_dir(&m, &ab, src, rcv, fs, dur, &dir, aim);
     println!("平面组/一阶反射 {} 条，直达 {:.2} ms", ir.n_early, ir.direct_s * 1e3);
     // 逐带 IR 直接写进 WAV（比较时按带独立算参）
     let mut chans: Vec<Vec<f32>> = Vec::new();

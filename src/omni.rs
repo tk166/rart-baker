@@ -15,6 +15,7 @@
 //! 省掉一次滤波。对"脉冲序列的时域参数"影响可忽略，但**不是**数学等价。
 
 use rart_core::geom::early::{self, EarlyOpts};
+use rart_core::render::directivity::Directivity;
 use rart_core::geom::obj::MeshData;
 use rart_core::room::absorption::{Absorber, N_BANDS};
 
@@ -35,6 +36,22 @@ pub fn simulate(
     mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
     fs: f64, duration_s: f64,
 ) -> OmniIr {
+    simulate_dir(mesh, absorber, src, rcv, fs, duration_s, &Directivity::omni(), [1.0, 0.0, 0.0])
+}
+
+/// 带**声源指向性**的版本。
+///
+/// ⭐ 关键：每个 tap 的增益要按**声源发出该声音时所指的方向**取指向性，
+/// 而不是按"到达接收点的方向"：
+/// - 直达 tap：声源→接收点；
+/// - 一阶反射 tap：声源→**反射点**（`EarlyTap::point`）。
+///
+/// 这正是 RS4 实测"反射比直达强"的物理原因：Genelec 被瞄准反射板，
+/// 反射那条路走在声源正轴上，直达反而在离轴。
+pub fn simulate_dir(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+) -> OmniIr {
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let taps = early::first_order(mesh, &groups, src, rcv, &EarlyOpts { c: 343.0, tau_max: duration_s, tol: 1e-3 });
     let n = (duration_s * fs) as usize;
@@ -45,13 +62,18 @@ pub fn simulate(
     let r = norm(d);
     let dly = r / 343.0;
     let amp = 1.0 / r.max(1e-6);
-    splat(&mut bands, fs, dly, [amp; N_BANDS], n);
+    let g_dir = dir.gain(unit(d), aim);          // 直达：声源→接收点
+    splat(&mut bands, fs, dly, g_dir.map(|v| v * amp), n);
 
     for t in &taps {
         let refl = absorber.reflect(t);
         // 镜面口径：1/(d1+d2) × √((1−s)(1−α))
         let a = 1.0 / (t.d1 + t.d2).max(1e-6);
-        let gain = refl.specular.map(|v| v * a);
+        let g_emit = dir.gain(unit(sub(t.point, src)), aim); // 反射：声源→**反射点**
+        let gain = refl.specular.iter().zip(g_emit).map(|(v, g)| v * a * g).collect::<Vec<_>>();
+        let mut gain = gain;
+        gain.resize(N_BANDS, 0.0);
+        let gain: [f64; N_BANDS] = gain.try_into().unwrap();
         splat(&mut bands, fs, t.delay, gain, n);
     }
     OmniIr { fs, bands, n_early: taps.len(), direct_s: dly }
@@ -72,3 +94,7 @@ fn splat(bands: &mut [Vec<f64>], fs: f64, t_s: f64, gain: [f64; N_BANDS], n: usi
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 fn norm(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let n = norm(a);
+    if n < 1e-12 { [1.0, 0.0, 0.0] } else { [a[0] / n, a[1] / n, a[2] / n] }
+}
