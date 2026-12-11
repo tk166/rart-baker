@@ -219,6 +219,8 @@ pub struct BuildOutcome {
     pub t60: Vec<T60Row>,
     /// 逐带电平倾斜对照（`PLAN18 §21.8`）
     pub tilt: Vec<TiltRow>,
+    /// 输入预检（Warn 级的项意味着"这次的结果可能不可信"）
+    pub preflight: crate::preflight::Report,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -259,6 +261,16 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     std::fs::create_dir_all(&opts.work)
         .map_err(|e| BakerError::new(Stage::Prep, format!("建 {} 失败: {e}", opts.work.display())))?;
 
+    // ── ② 预检（`[实测]` 教训：超出设计范围的输入必须**提前**警告，不能静默出数）
+    let mesh_prep = load_prep_mesh(&opts.mesh).map_err(|e| BakerError::new(Stage::Load, e))?;
+    let mats = load_materials_csv(&opts.materials_csv).map_err(|e| BakerError::new(Stage::Materials, e))?;
+    let pf = crate::preflight::check(&mesh_prep, &mats,
+        &crate::preflight::Opts { points: opts.points, rays: opts.rays, fs: opts.fs });
+    if !pf.can_proceed() {
+        let e = pf.errors().next().unwrap();
+        return Err(BakerError::new(e_port(e.check), format!("预检不通过 `{}`：{}", e.check, e.detail)));
+    }
+
     // ④ ART 积分（最贵的一步：鞋盒 6 patch 约 2 s，真实房间分钟级）
     run_cli(Stage::Integrate, &[
         "art".into(), opts.mesh.display().to_string(),
@@ -295,7 +307,51 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     }
     let t60 = t60_vs_analytic(&bundle);
     let tilt = level_tilt(&bundle, opts.fs);
-    Ok(BuildOutcome { bundle, verdict, t60, tilt })
+    Ok(BuildOutcome { bundle, verdict, t60, tilt, preflight: pf })
+}
+
+/// 预检项 → 阶段归属（让报错能说"卡在第几步"）。
+fn e_port(check: &str) -> Stage {
+    match check {
+        "geometry-volume" | "mesh-open" | "mesh-nonmanifold" | "degenerate-triangles" => Stage::Prep,
+        "normals-inward" | "patch-count" | "patch-too-coarse" | "patch-coarse" => Stage::Prep,
+        "material-range" | "band-count" | "material-scattering" => Stage::Materials,
+        "sampling-points" | "sampling-rays" | "delay-quantization" => Stage::Integrate,
+        _ => Stage::Prep,
+    }
+}
+
+/// 复用老 CLI 的 raves-OBJ 解析（`usemtl Patch_N_Mat_X` 命名），不重复实现。
+fn load_prep_mesh(path: &Path) -> Result<rart_core::room::prep::Mesh, String> {
+    crate::legacy::load_mesh_for_preflight(path)
+}
+
+fn load_materials_csv(path: &Path) -> Result<rart_core::bundle::Materials, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let head = lines.next().ok_or("materials.csv 为空")?;
+    let mut it = head.split(',');
+    if it.next().unwrap_or("").trim() != "Frequencies" {
+        return Err("materials.csv 第一行必须以 Frequencies 开头".into());
+    }
+    let bands: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
+    let mut materials: std::collections::BTreeMap<String, rart_core::bundle::Material> = Default::default();
+    let mut expect_s: std::collections::HashSet<String> = Default::default();
+    for line in lines {
+        let mut it = line.split(',');
+        let name = it.next().unwrap_or("").trim().to_string();
+        let c: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
+        let full = if c.len() == 1 { vec![c[0]; bands.len()] }
+                   else if c.len() == bands.len() { c }
+                   else { return Err(format!("材质 {name} 系数个数 {} 不等于 1 或 {}", c.len(), bands.len())) };
+        if !materials.contains_key(&name) {
+            expect_s.insert(name.clone());
+            materials.insert(name, rart_core::bundle::Material { absorption: full, scattering: vec![] });
+        } else if expect_s.remove(&name) {
+            if let Some(m) = materials.get_mut(&name) { m.scattering = full }
+        } else { return Err(format!("材质 {name} 出现超过两次")) }
+    }
+    Ok(rart_core::bundle::Materials { band_centers_hz: bands, materials })
 }
 
 fn run_cli(stage: Stage, args: &[String]) -> Result<(), BakerError> {

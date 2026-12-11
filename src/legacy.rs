@@ -340,6 +340,11 @@ fn load_obj(path: &Path) -> rart_core::Result<rart_core::Mesh> {
     Ok(mesh)
 }
 
+/// 给预检用的入口（只是把私有解析器暴露出来，不做任何额外处理）。
+pub fn load_mesh_for_preflight(path: &Path) -> rart_core::Result<rart_core::Mesh> {
+    load_raves_obj(path)
+}
+
 fn load_raves_obj(path: &Path) -> rart_core::Result<rart_core::Mesh> {
     // raves 的 OBJ 与普通 OBJ 的差别：`usemtl Patch_N_Mat_X`
     // ⇒ patch id 从名字里取，不从出现顺序取

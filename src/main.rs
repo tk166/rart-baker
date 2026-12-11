@@ -52,6 +52,21 @@ fn cmd_build(args: &[String]) -> i32 {
         Ok(o) => o,
         Err(e) => { eprintln!("❌ {e}"); return 1 }
     };
+    // ── 预检：**先告诉用户"这份输入是否在设计范围内"**，再给数字
+    println!("\n=== 输入预检 ===");
+    if o.preflight.findings.is_empty() { println!("（无）") }
+    for f in &o.preflight.findings {
+        let m = match f.severity {
+            rart_baker::PreSeverity::Error => "❌",
+            rart_baker::PreSeverity::Warn => "⚠️ ",
+            rart_baker::PreSeverity::Info => "ℹ️ ",
+        };
+        println!("{m} {:<22} {}", f.check, f.detail);
+        if !f.hint.is_empty() { println!("   → {}", f.hint) }
+    }
+    let nw = o.preflight.warns().count();
+    if nw > 0 { println!("\n⚠️ {nw} 条警告：**这次的结果可能不可信**（不是失败，但要打折看待）") }
+
     println!("\n=== 门禁（{} 条警告）===", o.verdict.warnings().count());
     for g in &o.verdict.gates {
         if !g.ok { println!("⚠️  {:<22} {}", g.check, g.detail) }

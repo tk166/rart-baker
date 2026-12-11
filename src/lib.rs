@@ -24,9 +24,11 @@
 pub mod error;
 pub mod legacy;
 pub mod pipeline;
+pub mod preflight;
 pub mod report;
 
 pub use error::{BakerError, Stage};
+pub use preflight::{Finding, Report as PreflightReport, Severity as PreSeverity};
 pub use pipeline::{build, check_bundle, level_tilt, require_ok, t60_vs_analytic,
                    BuildOpts, BuildOutcome, Gate, Severity, T60Row, TiltRow, Verdict};
 pub use report::{BakeReport, BandMetric, Source};
