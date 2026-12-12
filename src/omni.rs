@@ -209,30 +209,66 @@ fn simulate_dir_diff_full(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     min_excess_m: f64, require_shadow: bool,
 ) -> OmniIr {
-    let mut base = simulate_dir(mesh, absorber, src, rcv, fs, duration_s, dir, aim);
-
-    // 用 core 的 UTD 实现算一阶衍射（不重写公式）
+    // ⚠️ `[2026-12-14]` UTD 的**复振幅必须带相位**：旧实现只取模再 `splat`，
+    // 同一时刻附近的多条棱（RS5 有 4 条：顶棱 + 两侧棱）会**同相叠加**，
+    // 实测比经典刀口参考偏强 4–8 dB（低频率最差）。相位取 `diffracted_over_free` 的辐角，
+    // 由 `synth_coherent` 在窗内做**复数**求和。
+    let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let occ = Occluder::new(mesh);
     let ed = edges::extract_edges(mesh, 20.0);
-    let mut cfg = rart_core::render::graph::EngineConfig {
-        direct: rart_core::render::graph::Tap::monopole_dir(0.0, 1.0, [1.0; 6], [1.0, 0.0, 0.0], "d"),
-        early: Vec::new(),
-        diffuse: Vec::new(),
-        modal: None,
-        crossfade_width_oct: 1.0 / 3.0,
-        crossfade_power: true,
-        tail: None,
-        late_transition: None,
-    };
-    let n = rart_core::render::diffraction::append_diffraction_taps_full(
-        &mut cfg, &occ, &ed, src, rcv, 343.0, 64, min_excess_m, &[], require_shadow);
-    let n_samples = (duration_s * fs) as usize;
-    for t in &cfg.early {
-        // 衍射 tap 的增益已经是"相对自由场 × 几何扩散"的振幅口径
-        splat(&mut base.bands, fs, t.delay_s, t.gain, n_samples);
+    let tol = 1e-3;
+    let mut arrivals: Vec<Arrival> = Vec::new();
+    let zero = [0.0f64; N_BANDS];
+
+    let d0 = sub(rcv, src);
+    let r0 = norm(d0);
+    if !occ.blocked_ray(src, unit(d0), 1e-9, r0 - tol, None) {
+        let g = dir.gain(unit(d0), aim);
+        arrivals.push(Arrival {
+            d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true,
+        });
     }
-    base.n_diffr = n;
-    base
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true);
+    let n_early = pure.len();
+    for (t, fz) in &pure {
+        let spec = absorber.specular_path(&t.path, &groups);
+        let g = dir.gain(unit(sub(t.point, src)), aim);
+        let a = t.image_gain;
+        arrivals.push(Arrival {
+            d: t.delay,
+            amp: std::array::from_fn(|b| spec[b] * a * g[b] * fz[b]),
+            ph: zero, coherent: true,
+        });
+    }
+
+    let mut n_diff = 0usize;
+    let paths = edges::diffraction_paths_checked(&occ, &ed, src, rcv, min_excess_m, &[], require_shadow, &|_| true);
+    for pth in &paths {
+        let geo = rart_core::render::diffraction::WedgeGeom {
+            n: pth.wedge_n, s: pth.s, r: pth.r, phi_s: pth.phi_s, phi_r: pth.phi_r,
+            sin2_beta0: pth.sin2_beta0,
+            // 生产默认：声学**硬**面（MDF / 混凝土 / 瓷砖）。Kirchhoff 参照解对应 −1（软边界），
+            // 两者差 0.4–2.3 dB 是**物理差异**，见 EVAL01 §34。
+            reflection_sign: 1.0,
+        };
+        let g_emit = dir.gain(unit(sub(pth.point, src)), aim);
+        let mut amp = [0.0f64; N_BANDS];
+        let mut ph = [0.0f64; N_BANDS];
+        for b in 0..N_BANDS {
+            let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
+            let (re, im) = geo.diffracted_over_free(k);
+            amp[b] = (re * re + im * im).sqrt() / pth.length.max(1e-6) * g_emit[b];
+            ph[b] = im.atan2(re);
+        }
+        arrivals.push(Arrival { d: pth.length / 343.0, amp, ph, coherent: true });
+        n_diff += 1;
+    }
+
+    let n = (duration_s * fs) as usize;
+    let mut bands = vec![vec![0.0f64; n]; N_BANDS];
+    let win_ms: f64 = std::env::var("OMNI_WIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    synth_coherent(&arrivals, &mut bands, fs, n, win_ms * 1e-3);
+    OmniIr { fs, bands, n_early, direct_s: r0 / 343.0, n_diffr: n_diff, nodes: 0, truncated: false }
 }
 
 /// 把一个点对**所有平面组**做至多 `max_k` 次镜像，返回 `(镜像点, 经过的组序列)`。
@@ -507,21 +543,63 @@ pub fn simulate_dir_diff_patch_self(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     min_excess_m: f64,
 ) -> OmniIr {
-    let mut base = simulate_dir(mesh, absorber, src, rcv, fs, duration_s, dir, aim);
+    // ⚠️ `[2026-12-14]` UTD 的**复振幅必须带相位**：旧实现只取模再 `splat`，
+    // 同一时刻附近的多条棱（RS5 有 4 条：顶棱 + 两侧棱）会**同相叠加**，
+    // 实测比经典刀口参考偏强 4–8 dB（低频率最差）。相位取 `diffracted_over_free` 的辐角，
+    // 由 `synth_coherent` 在窗内做**复数**求和。
+    let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let occ = Occluder::new(mesh);
     let ed = edges::extract_edges(mesh, 20.0);
-    let mut cfg = rart_core::render::graph::EngineConfig {
-        direct: rart_core::render::graph::Tap::monopole_dir(0.0, 1.0, [1.0; 6], [1.0, 0.0, 0.0], "d"),
-        early: Vec::new(), diffuse: Vec::new(), modal: None,
-        crossfade_width_oct: 1.0 / 3.0, crossfade_power: true,
-        tail: None, late_transition: None,
-    };
-    let n = rart_core::render::diffraction::append_diffraction_taps_patch_self(
-        &mut cfg, &occ, &ed, src, rcv, 343.0, 64, min_excess_m);
-    let n_samples = (duration_s * fs) as usize;
-    for t in &cfg.early { splat(&mut base.bands, fs, t.delay_s, t.gain, n_samples) }
-    base.n_diffr = n;
-    base
+    let tol = 1e-3;
+    let mut arrivals: Vec<Arrival> = Vec::new();
+    let zero = [0.0f64; N_BANDS];
+
+    let d0 = sub(rcv, src);
+    let r0 = norm(d0);
+    if !occ.blocked_ray(src, unit(d0), 1e-9, r0 - tol, None) {
+        let g = dir.gain(unit(d0), aim);
+        arrivals.push(Arrival {
+            d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true,
+        });
+    }
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true);
+    let n_early = pure.len();
+    for (t, fz) in &pure {
+        let spec = absorber.specular_path(&t.path, &groups);
+        let g = dir.gain(unit(sub(t.point, src)), aim);
+        let a = t.image_gain;
+        arrivals.push(Arrival {
+            d: t.delay,
+            amp: std::array::from_fn(|b| spec[b] * a * g[b] * fz[b]),
+            ph: zero, coherent: true,
+        });
+    }
+
+    let mut n_diff = 0usize;
+    let paths = edges::diffraction_paths_patch_self(&occ, &ed, src, rcv, min_excess_m, &[], true, &|_| true);
+    for pth in &paths {
+        let geo = rart_core::render::diffraction::WedgeGeom {
+            n: pth.wedge_n, s: pth.s, r: pth.r, phi_s: pth.phi_s, phi_r: pth.phi_r,
+            sin2_beta0: pth.sin2_beta0, reflection_sign: 1.0,
+        };
+        let g_emit = dir.gain(unit(sub(pth.point, src)), aim);
+        let mut amp = [0.0f64; N_BANDS];
+        let mut ph = [0.0f64; N_BANDS];
+        for b in 0..N_BANDS {
+            let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
+            let (re, im) = geo.diffracted_over_free(k);
+            amp[b] = (re * re + im * im).sqrt() / pth.length.max(1e-6) * g_emit[b];
+            ph[b] = im.atan2(re);
+        }
+        arrivals.push(Arrival { d: pth.length / 343.0, amp, ph, coherent: true });
+        n_diff += 1;
+    }
+
+    let n = (duration_s * fs) as usize;
+    let mut bands = vec![vec![0.0f64; n]; N_BANDS];
+    let win_ms: f64 = std::env::var("OMNI_WIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    synth_coherent(&arrivals, &mut bands, fs, n, win_ms * 1e-3);
+    OmniIr { fs, bands, n_early, direct_s: r0 / 343.0, n_diffr: n_diff, nodes: 0, truncated: false }
 }
 
 pub fn simulate_dir_diff_image(

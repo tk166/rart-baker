@@ -33,6 +33,17 @@
 //! 平面上按 `λ₄ₖ / 6` 的间距撒点（4 kHz = 8.6 cm ⇒ 1.4 cm），保留落在组内的点；
 //! 每带按 `Δt = 1/(4 f_b)` 分箱累积**复**振幅，最后取实部写回逐带 IR。
 //! 落点数是 5k–2e4 级，毫秒量级。
+//!
+//! # ⛔ 一次**未完成**的尝试（记在这里，别重复走）
+//!
+//! 想用 Babinet「`p_总 = p_自由 − ∫∫_屏`」给**薄屏的影区**做 oracle（与 UTD 互校）。结果：
+//! ① 前置系数在 `e^{−jkr}` 约定下应为 **`+jk/2π`（即 +j）**——我先后漏掉、又写成 `−j`，
+//!    两者在**只比幅度**时都看不出来（无限板→镜像的判据照样过），但相干相减时全错；
+//! ② 即使系数改对，2D 面元积分在"屏顶 + 硬地板 + 有限屏宽"的 RS5 几何上仍给不出与
+//!    经典刀口一致的结果（`|总场| > |自由场|`），说明还有几何/边界条件的口径没对齐。
+//! ⇒ **改用经典刀口 Fresnel 积分做 oracle**（`core` 的 `knife_edge_soft_matches_fresnel_oracle`
+//! 已有），已与实测互校：实测落在刀口值 **±2.8 dB** 内（250 Hz–4 kHz）。
+//! 该尝试的代码已删除，只留这条结论。
 
 use rart_core::geom::early::PlaneGroup;
 use rart_core::geom::obj::MeshData;
@@ -132,11 +143,20 @@ pub fn plate_ka_field(
             let alpha = absorber.alpha_banded(mat, b, theta).clamp(0.0, 1.0);
             let scat = absorber.scatter_band(mat, b).clamp(0.0, 1.0);
             let refl = ((1.0 - alpha) * (1.0 - scat)).max(0.0).sqrt();
-            // Kirchhoff 前置系数 −jk/2π
+            // Rayleigh–Sommerfeld 前置系数：在 `e^{−jkr}` 约定下是 **+jk/2π**（即 +j 的 90° 相位）。
+            //
+            // 推导（慢度积分自检）：`∫∫ (j/λ)(1/sr) e^{−jk(s+r)} dS`
+            //   = `(j/λ)(1/sr)·2π sr/(jk(s+r))` = `2π/(kλ(s+r))` = `1/(s+r)` = 自由场 ✓
+            // ⚠️ `[踩过两次]` ① 第一版完全漏了这 90°；② 第二版写成 `−j`。两者在
+            //    **只比幅度**时都看不出来（无限板→镜像的判据照样过），但一旦要与入射场
+            //    **相干相加**（Babinet：总场 = 自由场 − 屏面积分）就会给出"屏几乎不挡"
+            //    甚至 `|总场| > |自由场|`（比值 1.19/1.81，物理上不可能）。
             let amp = refl * k / (2.0 * PI) * obl;
             let ph = -k * (s + r);
-            acc[b].0 += amp * ph.cos();
-            acc[b].1 += amp * ph.sin();
+            let (er, ei) = (amp * ph.cos(), amp * ph.sin());
+            // +j · (er + j·ei) = −ei + j·er
+            acc[b].0 -= ei;
+            acc[b].1 += er;
         }
     }
     Some((acc, pts.len()))
@@ -176,9 +196,10 @@ pub fn plate_ka_bands(
             let refl = ((1.0 - alpha) * (1.0 - scat)).max(0.0).sqrt();
             let amp = refl * k / (2.0 * PI) * 0.5 * (cos_i + cos_r) / (s * r) * d_a;
             let ph = -k * (s + r);
+            let (er, ei) = (amp * ph.cos(), amp * ph.sin());
             let ib = ((t / dt) as usize).min(nb - 1);
-            acc[ib].0 += amp * ph.cos();
-            acc[ib].1 += amp * ph.sin();
+            acc[ib].0 -= ei;          // 同样含 +j
+            acc[ib].1 += er;
         }
         for (ib, (re, _im)) in acc.iter().enumerate() {
             let i = (((ib as f64 + 0.5) * dt) * fs) as usize;
@@ -332,3 +353,4 @@ mod tests {
         assert!(d < 1e-6);
     }
 }
+
