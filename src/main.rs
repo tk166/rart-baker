@@ -195,6 +195,18 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let order: u8 = get("--order").and_then(|v| v.parse().ok()).unwrap_or(1);
     let min_excess: Option<f64> = get("--diffraction").and_then(|v| v.parse().ok());
     let diff_img: Option<u8> = get("--diff-image").and_then(|v| v.parse().ok());
+    // `--diff-patch-self <min_excess>`：厚体（物件挡视线）用，逐棱可见性排除物件自身面
+    let patch_self: Option<f64> = get("--diff-patch-self").and_then(|v| v.parse().ok());
+    if let Some(mx) = patch_self {
+        let ir = rart_baker::omni::simulate_dir_diff_patch_self(
+            &m, &ab, src, rcv, fs, dur, &dir, aim, mx);
+        let mut chans: Vec<Vec<f32>> = Vec::new();
+        for b in &ir.bands { chans.push(b.iter().map(|v| *v as f32).collect()) }
+        println!("厚体衍射（patch 自排除，min_excess={mx} m）：{} 条 tap，直达 {:.2} ms",
+                 ir.n_diffr, ir.direct_s * 1e3);
+        let out_a = rart_spatial_wav(&chans, fs);
+        return match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
+    }
     let ir = match (diff_img, min_excess) {
         (Some(k), _) => rart_baker::omni::simulate_dir_diff_image(
             &m, &ab, src, rcv, fs, dur, &dir, aim, k, 0.001),

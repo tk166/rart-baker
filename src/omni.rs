@@ -438,6 +438,32 @@ pub fn synth_coherent(
 /// **通用便宜解 + 相干叠加**：镜像展开 → 单次衍射（复数 UTD）→ 相干求和。
 ///
 /// 覆盖 `反射^k → 衍射` 与 `衍射 → 反射^k`；不覆盖交替路径（需束追踪，EVAL01 §18.2）。
+/// **厚体版**衍射仿真：与 [`simulate_dir_diff`] 相同，但逐棱可见性排除物件自身的面。
+///
+/// `[实测 RS6]` 用于"厚物件挡视线"（0.72 m 厚 MDF 矮墙）：不做自排除时两条轮廓棱都被
+/// 自己挡住，首达会晚 3.5 ms（21.5 而非 17.95 ms）。`min_excess` 必须 > 0（建议 0.01 m）。
+pub fn simulate_dir_diff_patch_self(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    min_excess_m: f64,
+) -> OmniIr {
+    let mut base = simulate_dir(mesh, absorber, src, rcv, fs, duration_s, dir, aim);
+    let occ = Occluder::new(mesh);
+    let ed = edges::extract_edges(mesh, 20.0);
+    let mut cfg = rart_core::render::graph::EngineConfig {
+        direct: rart_core::render::graph::Tap::monopole_dir(0.0, 1.0, [1.0; 6], [1.0, 0.0, 0.0], "d"),
+        early: Vec::new(), diffuse: Vec::new(), modal: None,
+        crossfade_width_oct: 1.0 / 3.0, crossfade_power: true,
+        tail: None, late_transition: None,
+    };
+    let n = rart_core::render::diffraction::append_diffraction_taps_patch_self(
+        &mut cfg, &occ, &ed, src, rcv, 343.0, 64, min_excess_m);
+    let n_samples = (duration_s * fs) as usize;
+    for t in &cfg.early { splat(&mut base.bands, fs, t.delay_s, t.gain, n_samples) }
+    base.n_diffr = n;
+    base
+}
+
 pub fn simulate_dir_diff_image(
     mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
