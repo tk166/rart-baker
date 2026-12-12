@@ -69,6 +69,21 @@ pub fn simulate_dir_order(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     order: u8, node_budget: usize,
 ) -> OmniIr {
+    simulate_dir_order_ex(mesh, absorber, src, rcv, fs, duration_s, dir, aim, order, node_budget, true)
+}
+
+/// 同 [`simulate_dir_order`]，但可**关掉"面内镜面点 + \|F(v)\|/√2"的补丁**。
+///
+/// `[为什么要能关]` 那个补丁是"有限板部分照明"的**近似**（`W13`）。改用
+/// [`crate::plate_ka`] 的 Kirchhoff 面元积分后，同一份场会被算两遍
+/// （实测 RS2：2 条 Fresnel 补丁 tap + 面元积分 ⇒ 偏强 +10…+24 dB 的一部分就是它）。
+/// ⇒ `fresnel_edge = false` 时那些候选一条都不加，由面元积分负责。
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_order_ex(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    order: u8, node_budget: usize, fresnel_edge: bool,
+) -> OmniIr {
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol: 1e-3 };
@@ -78,7 +93,7 @@ pub fn simulate_dir_order(
                                   if node_budget == 0 { 200_000 } else { node_budget });
     // 一阶：用带 Fresnel 修正的候选（高阶仍由 image_sources 给）
     let (taps, fzs): (Vec<early::EarlyTap>, Vec<[f64; N_BANDS]>) = if order <= 1 {
-        let v = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, 1e-3);
+        let v = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, 1e-3, fresnel_edge);
         (v.iter().map(|(t, _)| t.clone()).collect(), v.into_iter().map(|(_, f)| f).collect())
     } else {
         (is.taps, Vec::new())
@@ -264,7 +279,7 @@ fn dist_point_seg(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// 反射点到该平面组**边界**的距离；点在面内则为 0。
-fn distance_to_group(mesh: &MeshData, g: &early::PlaneGroup, p: [f64; 3]) -> f64 {
+pub fn distance_to_group(mesh: &MeshData, g: &early::PlaneGroup, p: [f64; 3]) -> f64 {
     if early::point_in_group_tri(mesh, g, p, 1e-9).is_some() { return 0.0 }
     let mut best = f64::INFINITY;
     for &ti in &g.tris {
@@ -302,12 +317,13 @@ fn fresnel_edge_factor(v: f64) -> f64 {
 /// ⇒ 这里把"落在面外但离边不远"的候选也收进来，用 Fresnel 因子连续过渡。
 fn reflective_taps(
     mesh: &MeshData, groups: &[early::PlaneGroup], occ: &Occluder<'_>,
-    src: [f64; 3], rcv: [f64; 3], duration_s: f64, tol: f64,
+    src: [f64; 3], rcv: [f64; 3], duration_s: f64, tol: f64, fresnel_edge: bool,
 ) -> Vec<(early::EarlyTap, [f64; N_BANDS])> {
     let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol };
     let mut out: Vec<(early::EarlyTap, [f64; N_BANDS])> = early::image_sources(
         occ, mesh, groups, src, rcv, &opts, 1, 0).taps
         .into_iter().map(|t| (t, [1.0; N_BANDS])).collect();
+    if !fresnel_edge { return out }
     for (gi, g) in groups.iter().enumerate() {
         let n = g.normal;
         // ⚠️ 必须用**源镜像**与收点的连线求交（源/收都在面同侧时直连线不过平面）
@@ -530,7 +546,7 @@ pub fn simulate_dir_diff_image(
     }
 
     // ── 纯镜面反射（一阶）：**有限面 Fresnel 修正**（见 reflective_taps）
-    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol);
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true);
     let mut n_early = pure.len();
     for (t, fz) in &pure {
         let spec = absorber.specular_path(&t.path, &groups);

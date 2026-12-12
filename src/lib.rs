@@ -26,6 +26,7 @@ pub mod error;
 pub mod iso3382;
 pub mod rt;
 pub mod omni;
+pub mod plate_ka;
 pub mod wavread;
 pub mod legacy;
 pub mod pipeline;
