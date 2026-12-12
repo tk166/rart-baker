@@ -438,6 +438,23 @@ pub fn synth_coherent(
 /// **通用便宜解 + 相干叠加**：镜像展开 → 单次衍射（复数 UTD）→ 相干求和。
 ///
 /// 覆盖 `反射^k → 衍射` 与 `衍射 → 反射^k`；不覆盖交替路径（需束追踪，EVAL01 §18.2）。
+/// 给已算好的逐带 IR 施加**空气吸收**（逐带 `exp(−m_b·d)`，`d` 为该 tap 的路程）。
+///
+/// 用于自由场/板阵列类场景（`sim-rs`）：`m_b` 与房间侧用**同一个** ISO 9613-1 公式，
+/// 这样"统一口径"不是靠人肉约定。
+pub fn apply_air(ir: &mut OmniIr, m: &[f64; N_BANDS]) {
+    let n = ir.bands.first().map(|b| b.len()).unwrap_or(0);
+    for b in 0..N_BANDS {
+        let mb = m[b];
+        if mb <= 0.0 { continue }
+        // 逐样本按"该样本对应的时间 × c"近似路程：自由场里 t·c 即路程
+        for i in 0..n {
+            let dist = i as f64 / ir.fs * 343.0;
+            ir.bands[b][i] *= (-mb * dist).exp();
+        }
+    }
+}
+
 /// **厚体版**衍射仿真：与 [`simulate_dir_diff`] 相同，但逐棱可见性排除物件自身的面。
 ///
 /// `[实测 RS6]` 用于"厚物件挡视线"（0.72 m 厚 MDF 矮墙）：不做自排除时两条轮廓棱都被

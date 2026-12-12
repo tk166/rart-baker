@@ -207,7 +207,7 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         let out_a = rart_spatial_wav(&chans, fs);
         return match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
     }
-    let ir = match (diff_img, min_excess) {
+    let mut ir = match (diff_img, min_excess) {
         (Some(k), _) => rart_baker::omni::simulate_dir_diff_image(
             &m, &ab, src, rcv, fs, dur, &dir, aim, k, 0.001),
         _ => match min_excess {
@@ -221,6 +221,18 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     }
     if ir.n_diffr > 0 { println!("一阶衍射 tap：{} 条（min excess {} m）", ir.n_diffr, min_excess.unwrap_or(0.0)) }
     println!("平面组/一阶反射 {} 条，直达 {:.2} ms", ir.n_early, ir.direct_s * 1e3);
+    // ── 空气吸收（自由场/板类）：与房间侧同一套 ISO 9613-1 公式
+    if let Some(spec) = get("--air-iso") {
+        let t: Vec<f64> = spec.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if t.len() >= 2 {
+            let at = t.get(2).copied().unwrap_or(1.0);
+            let v = rart_baker::rt::air_m_iso(&[125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+                                              t[0], t[1], at);
+            rart_baker::omni::apply_air(&mut ir, &[v[0], v[1], v[2], v[3], v[4], v[5]]);
+            println!("空气吸收（ISO 9613-1，T={}°C rh={}% at={}）：{}", t[0], t[1], at,
+                     v.iter().map(|x| format!("{x:.5}")).collect::<Vec<_>>().join(" "));
+        }
+    }
     // ── 统计晚场尾（房间类场景才需要；自由场板类不要开）
     let mut ir = ir;
     if args.iter().any(|a| a == "--room-tail") {
@@ -314,15 +326,30 @@ fn cmd_sim_rt(args: &[String]) -> i32 {
         e_min: get("--e-min").and_then(|v| v.parse().ok()).unwrap_or(1e-8),
         seed: get("--seed").and_then(|v| v.parse().ok()).unwrap_or(0x5EED_1234),
         random_incidence: args.iter().any(|a| a == "--random-incidence"),
-        // `--air-m "m125,m250,..."` 或 `--air-m solved`（用实测反解表，见 EVAL01 §36）
-        air_m: match get("--air-m") {
+        // `--air-iso "T,rh[,at]"`：**老方法**（ISO 9613-1 公式），at 缺省 1.0=fc
+        // `--air-m "m125,m250,..."` / `--air-m solved`：新方法（实测反解表，EVAL01 §36）
+        air_m: match (get("--air-iso"), get("--air-m")) {
+            (Some(spec), _) => {
+                let t: Vec<f64> = spec.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if t.len() < 2 { eprintln!("❌ --air-iso 需要 \"温度,湿度[,at比值]\""); return 2 }
+                let at = t.get(2).copied().unwrap_or(1.0);
+                let v = rart_baker::rt::air_m_iso(&[125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+                                                  t[0], t[1], at);
+                println!("空气吸收（ISO 9613-1，T={}°C rh={}% at={}）：{}",
+                         t[0], t[1], at,
+                         v.iter().map(|x| format!("{x:.5}")).collect::<Vec<_>>().join(" "));
+                Some([v[0], v[1], v[2], v[3], v[4], v[5]])
+            }
+            (None, Some(_)) => match get("--air-m") {
             Some("solved") => Some(SOLVED_AIR_M),
             Some(v) => {
                 let t: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if t.len() != 6 { eprintln!("❌ --air-m 需要 6 个值（125…4000 Hz）"); return 2 }
                 Some([t[0], t[1], t[2], t[3], t[4], t[5]])
             }
-            None => None,
+                None => None,
+            },
+            (None, None) => None,
         },
     };
     let t0 = std::time::Instant::now();
