@@ -263,11 +263,13 @@ fn cmd_eval(args: &[String]) -> i32 {
     // `--band-irs`：输入是 `sim-rs` 输出的**逐带 IR**（6 声道 = 125…4000 Hz），不要再滤波
     let band_irs = args.iter().any(|a| a == "--band-irs");
     let against = get("--against").map(str::to_string);
+    // `--per-point-csv <path>`：逐文件逐带导出（供外部做中位数/分位数统计）
+    let per_point = get("--per-point-csv").map(str::to_string);
     // 位置参数 = 路径；但 `--against <file>` 的**值**也是位置参数形态，要排除
     let mut skip_next = false;
     let paths: Vec<String> = args.iter().skip(1).filter(|a| {
         if skip_next { skip_next = false; return false }
-        if *a == "--against" { skip_next = true; return false }
+        if *a == "--against" || *a == "--per-point-csv" { skip_next = true; return false }
         !a.starts_with("--")
     }).cloned().collect();
     if paths.is_empty() {
@@ -310,6 +312,20 @@ fn cmd_eval(args: &[String]) -> i32 {
         };
         points.push(p);
         if points.len() <= 3 { println!("读入 {name}：{:.2} s @ {:.0} Hz", w.mono.len() as f64 / w.fs, w.fs) }
+    }
+
+    if let Some(pcsv) = &per_point {
+        let mut out = String::from("file,band,t30_s,t20_s,edt_s,c50_db,c80_db,d50,ts_ms,g_db\n");
+        for pt in &points {
+            for b in &pt.bands {
+                out.push_str(&format!("{},{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.3},{:.3}\n",
+                    pt.name, b.band_hz, b.t30_s, b.t20_s, b.edt_s, b.c50_db, b.c80_db,
+                    b.d50, b.ts_ms, b.g_db));
+            }
+        }
+        if let Err(e) = std::fs::write(pcsv, out) { eprintln!("❌ 写 {pcsv}: {e}"); return 1 }
+        println!("逐点明细已写入 {pcsv}（{} 个测点 × {} 带）",
+                 points.len(), points.first().map_or(0, |p| p.bands.len()));
     }
 
     let stats = rart_baker::aggregate(&points);

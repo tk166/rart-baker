@@ -110,7 +110,7 @@ fn main() {
     // 逐带电平（能量口径，dB，相对第 1 带）
     let mut e = [0.0f64; 6];
     for (band, fc) in BANDS.iter().enumerate() {
-        let x = rart_core::metrics::octave_filter(&ir, fs, *fc);
+        let x = rart_core::metrics::causal_octave_filter(&ir, fs, *fc);
         e[band] = x.iter().map(|v| v * v).sum();
     }
     let e0 = e[0].max(1e-30);

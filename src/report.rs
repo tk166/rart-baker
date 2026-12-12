@@ -57,7 +57,10 @@ impl BakeReport {
         use rart_core::metrics as m;
         let mut bands = Vec::with_capacity(centers_hz.len());
         for &fc in centers_hz {
-            let x = if centers_hz.len() == 1 { ir.to_vec() } else { m::octave_filter(ir, fs, fc) };
+            // ⚠️ **零相位**（2026-12-12）：因果二阶带通的拖尾会被 Schroeder 积分当成房间衰减，
+            // 实测在两端偏 +20~33 %（见 EVAL01 §22.2）。量指标一律用零相位版。
+            let x = if centers_hz.len() == 1 { ir.to_vec() }
+                    else { m::fractional_octave_filter_zero_phase(ir, fs, fc, 1.0) };
             let t30 = m::t30(&x, fs);
             bands.push(BandMetric {
                 band_hz: fc,
