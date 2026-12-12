@@ -81,21 +81,27 @@ pub fn point_from_ir(name: &str, ir: &[f64], fs: f64) -> PointParams {
 ///
 /// `fraction = 1.0` 是倍频程，`1.0/3.0` 是 1/3 倍频程（`Q = 1/(2·sinh(ln2/2·BW))`）。
 pub fn point_from_ir_bands(name: &str, ir: &[f64], fs: f64, band_list: &[f64], fraction: f64) -> PointParams {
+    // ⚠️ **对齐直达声起点**：ISO 的 50/80 ms 时间窗从直达到达时刻算。
+    // 大空间里这个时延可达 50 ms 以上，不对齐会让 C80/D50 彻底错（见 `metrics::direct_onset`）。
+    let onset = m::direct_onset(ir, fs);
     let bands = band_list.iter().map(|&fc| {
         // ⚠️ 逐带在该带**滤波后的 IR** 上算（不能在全带上算完再拆，两者结果不同）
         // ⚠️ **零相位**：因果滤波的拖尾会冒充房间衰减（实测两端偏 +20~33 %，中频仅 1–2 %）
-        let x = m::fractional_octave_filter_zero_phase(ir, fs, fc, fraction);
+        let xf = m::fractional_octave_filter_zero_phase(ir, fs, fc, fraction);
+        // EDC 类用未截断信号（与时间原点无关，且截断会削掉低频直达声）；
+        // 窗口类用对齐到直达声的信号（ISO 的 50/80 ms 从直达算）。
+        let x = if onset < xf.len() { &xf[onset..] } else { &xf[..0] };
         BandParams {
             band_hz: fc,
-            t30_s: m::t30(&x, fs),
-            t20_s: m::t20(&x, fs),
-            edt_s: m::edt(&x, fs),
+            t30_s: m::t30(&xf, fs),
+            t20_s: m::t20(&xf, fs),
+            edt_s: m::edt(&xf, fs),
             c50_db: m::c50(&x, fs),
             c80_db: m::c80(&x, fs),
             d50: m::d50(&x, fs),
             ts_ms: m::centre_time(&x, fs) * 1e3,
             // `G`：能量口径。相对值 = 相对 63 Hz 带（标定后才是绝对 G）
-            g_db: 10.0 * energy(&x).max(1e-30).log10(),
+            g_db: 10.0 * energy(&xf).max(1e-30).log10(),
         }
     }).collect::<Vec<_>>();
     // 归一到 63 Hz 带 ⇒ G_rel；标注见报告头
@@ -119,6 +125,12 @@ pub fn point_from_band_irs(name: &str, band_irs: &[Vec<f64>], fs: f64) -> PointP
 /// 而 `sim-rs` 输出的是 **125 Hz 起 6 个** ⇒ 每条指标都**错一格**
 /// （125 Hz 的数被记成 63 Hz，4000 Hz 的数丢了）。频带必须由调用方给。
 pub fn point_from_band_irs_with(name: &str, band_irs: &[Vec<f64>], fs: f64, band_list: &[f64]) -> PointParams {
+    // ⚠️ **对齐直达声起点**（ISO 的时间窗从直达算，不是从第 0 样本算）。
+    // 逐带 IR 没有"宽带信号"，用各带之和当宽带等价物。
+    let n_max = band_irs.iter().map(|b| b.len()).max().unwrap_or(0);
+    let mut sum = vec![0.0f64; n_max];
+    for b in band_irs { for (k, v) in b.iter().enumerate() { sum[k] += v } }
+    let onset = m::direct_onset(&sum, fs);
     let bands = band_list.iter().enumerate().map(|(i, &fc)| {
         let x = band_irs.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
         BandParams {

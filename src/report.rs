@@ -56,19 +56,23 @@ impl BakeReport {
     pub fn from_ir(ir: &[f64], fs: f64, centers_hz: &[f64]) -> Self {
         use rart_core::metrics as m;
         let mut bands = Vec::with_capacity(centers_hz.len());
+        // ⚠️ ISO 的时间窗从**直达到达时刻**算（大空间时延可达 50 ms 以上），先定起点
+        let onset = m::direct_onset(ir, fs);
         for &fc in centers_hz {
             // ⚠️ **零相位**（2026-12-12）：因果二阶带通的拖尾会被 Schroeder 积分当成房间衰减，
             // 实测在两端偏 +20~33 %（见 EVAL01 §22.2）。量指标一律用零相位版。
-            let x = if centers_hz.len() == 1 { ir.to_vec() }
-                    else { m::fractional_octave_filter_zero_phase(ir, fs, fc, 1.0) };
-            let t30 = m::t30(&x, fs);
+            let xf = if centers_hz.len() == 1 { ir.to_vec() }
+                     else { m::fractional_octave_filter_zero_phase(ir, fs, fc, 1.0) };
+            // EDC 类用未截断信号；窗口类用对齐后的
+            let x = if onset < xf.len() { xf[onset..].to_vec() } else { Vec::new() };
+            let t30 = m::t30(&xf, fs);
             bands.push(BandMetric {
                 band_hz: fc,
                 // ⚠️ `t30()` 返回的**已经是 60 dB 外推值**（`metrics::t_from_edc` 里是 `60·Δt/span`）。
                 // `[踩过]` 第一版在这里又乘了 2，报告直接偏大一倍（注入 0.30 s 量出 0.603 s）——
                 // 这正是"口径没写清"的典型：函数名叫 `t30`，返回的却是 T60。
                 t30_s: if t30.is_finite() { t30 } else { f64::NAN },
-                edt_s: m::edt(&x, fs),
+                edt_s: m::edt(&xf, fs),
                 c50_db: m::c50(&x, fs),
                 c80_db: m::c80(&x, fs),
                 d50: m::d50(&x, fs),
