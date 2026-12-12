@@ -51,6 +51,18 @@ pub struct RtOpts {
     pub e_min: f64,
     /// 随机种子（固定 ⇒ 结果可复现）
     pub seed: u64,
+    /// **逐带有效吸收系数 `m_b`（1/m）**：`None` = 不算空气吸收。
+    ///
+    /// `[怎么来的]` 从 BRAS 三个房间的**实测 T20** 反解（Sabine 含空气项）：
+    ///
+    /// ```text
+    /// m_b = (0.161·V/T_b − A_b) / (4V)
+    /// ```
+    ///
+    /// 三房独立求解的离散：2 kHz **11 %**、4 kHz **6 %** ⇒ 一致性好。
+    /// ⚠️ 但它是**有效吸收残差**（空气 + 拟合 α 的欠账），比 ISO 9613-1 公式值大 1.6–7 倍，
+    /// 所以**不能**当成纯空气物理常数引用；接入时必须做**留一验证**（见 EVAL01 §36）。
+    pub air_m: Option<[f64; N_BANDS]>,
     /// **用随机入射 α**（忽略入射角）。
     ///
     /// `[为什么要有这个开关]` 与 Eyring 对拍时必须打开：Eyring 的 `ᾱ` 是随机入射值，
@@ -62,7 +74,8 @@ pub struct RtOpts {
 impl Default for RtOpts {
     fn default() -> Self {
         Self { rays: 200_000, dt: 0.001, t_max: 4.0, max_bounces: 2000,
-               r_det: 0.5, e_min: 1e-8, seed: 0x5EED_1234, random_incidence: false }
+               r_det: 0.5, e_min: 1e-8, seed: 0x5EED_1234, air_m: None,
+               random_incidence: false }
     }
 }
 
@@ -199,6 +212,10 @@ pub fn trace(mesh: &MeshData, ab: &Absorber, src: [f64; 3], rcv: [f64; 3], opts:
                 }
             }
             first = false;
+            // 空气（有效吸收）：本段的能量衰减 `exp(−m_b·d)`
+            if let Some(mv) = opts.air_m {
+                for b in 0..N_BANDS { e[b] *= (-mv[b] * dist).exp() }
+            }
             t = t_hit;
             total_bounces += 1;
             if t > opts.t_max { break }

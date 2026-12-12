@@ -244,6 +244,26 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}（6 声道 = 6 个倍频程）"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
 }
 
+/// **实测反解的有效吸收系数 `m_b`（1/m，125…4000 Hz）**。
+///
+/// 来源：BRAS CR2/CR3/CR4 三房实测 T20 反解（`m=(0.161V/T−A)/(4V)`）。
+///
+/// # 只保留 2–4 kHz（**留一验证**的结论，不是选择性地挑好看的）
+///
+/// | 留出房间 | 用另两房拟合的 `m` / 该房自身反解 |
+/// |---|---|
+/// | CR2 | 2 k:1.21×, 4 k:1.13×；而 500 Hz:1.91×、1 k:1.50× |
+/// | CR3 | 2 k:0.81×, 4 k:0.95×；而 500 Hz:0.49×、1 k:0.60× |
+/// | CR4 | 2 k:1.03×, 4 k:0.94×；而 500 Hz:1.25×、1 k:1.20× |
+///
+/// ⇒ **2–4 kHz 可跨房迁移（0.81–1.21），低频不可（0.49–1.91）**。
+/// 低频那部分残差不是空气，而是**拟合 α 的欠账**（与房间的材质/面积误差绑在一起），
+/// 所以低频**不填**——填了等于把 CR2/CR3/CR4 的材质误差混进"空气"这个物理常数里。
+///
+/// ⚠️ 即便 2–4 kHz 的值也比 ISO 9613-1 公式大 **4–7 倍**，它是**有效值**（含未建模吸收），
+/// 不能当纯空气常数引用。
+const SOLVED_AIR_M: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.00371, 0.00937];
+
 /// `rart-baker sim-rt <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z`
 ///
 /// **射线追踪 → 能量直方图 → ISO 参数**（一次求解出 T20/EDT/C80/D50/Ts）。
@@ -294,6 +314,16 @@ fn cmd_sim_rt(args: &[String]) -> i32 {
         e_min: get("--e-min").and_then(|v| v.parse().ok()).unwrap_or(1e-8),
         seed: get("--seed").and_then(|v| v.parse().ok()).unwrap_or(0x5EED_1234),
         random_incidence: args.iter().any(|a| a == "--random-incidence"),
+        // `--air-m "m125,m250,..."` 或 `--air-m solved`（用实测反解表，见 EVAL01 §36）
+        air_m: match get("--air-m") {
+            Some("solved") => Some(SOLVED_AIR_M),
+            Some(v) => {
+                let t: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if t.len() != 6 { eprintln!("❌ --air-m 需要 6 个值（125…4000 Hz）"); return 2 }
+                Some([t[0], t[1], t[2], t[3], t[4], t[5]])
+            }
+            None => None,
+        },
     };
     let t0 = std::time::Instant::now();
     let r = rart_baker::rt::trace(&m, &ab, src, rcv, &opts);
