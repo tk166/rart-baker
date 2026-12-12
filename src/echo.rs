@@ -21,6 +21,9 @@ pub struct Peak { pub t_ms: f64, pub level_db: f64 }
 /// （声源到麦克风 3.8 m）⇒ 直接被排除，整个对比返回"没找到峰"。
 /// 现在默认 20 ms，并允许调用方覆盖（大房间直达可以更晚）。
 pub const DIRECT_WINDOW_MS: f64 = 20.0;
+
+/// 直达判据的门槛（相对全局最大峰，dB）。直达要"够响"才算，避免抓到噪声。
+const DIRECT_FLOOR_DB: f64 = -30.0;
 pub const MIN_GAP_MS: f64 = 1.0;
 
 /// 1 ms RMS 包络上的局部峰，按时间排序，电平相对全局最大。
@@ -47,16 +50,18 @@ fn envelope_peaks(ir: &[f64], fs: f64, floor_db: f64) -> Vec<(f64, f64)> {
     out.into_iter().map(|(t, e)| (t, 20.0 * (e / peak).log10())).collect()
 }
 
-/// 取直达峰（前 `DIRECT_WINDOW_MS` 内最强）。
+/// 取**直达峰**：窗口内**最先到达**且高于门槛的那个峰。
+///
+/// ⚠️ `[踩过]` 早先写成"窗口内最强者"。在 BRAS RS1 里声源是**瞄准地板**的
+/// ⇒ 反射比直达强，于是"直达"抓到了反射，三组配置都返回同一个 16.96 ms，
+/// 看上去像"直达没对上"。物理上直达的定义是**最先到达**，不是最响。
 pub fn direct_peak(ir: &[f64], fs: f64) -> Option<Peak> { direct_peak_within(ir, fs, DIRECT_WINDOW_MS) }
 
-/// 指定直达搜索窗口的版本。
+/// 指定直达搜索窗口的版本（同样取**最先**到达的合格峰）。
 pub fn direct_peak_within(ir: &[f64], fs: f64, window_ms: f64) -> Option<Peak> {
     let ps = envelope_peaks(ir, fs, -40.0);
-    let c: Vec<(f64, f64)> = ps.into_iter().filter(|(t, _)| *t <= window_ms).collect();
-    let (t, l) = c.into_iter().fold(None, |a: Option<(f64,f64)>, x| match a {
-        Some(b) if b.1 >= x.1 => Some(b), _ => Some(x) })?;
-    Some(Peak { t_ms: t, level_db: l })
+    let first = ps.iter().copied().find(|(t, l)| *t <= window_ms && *l >= DIRECT_FLOOR_DB)?;
+    Some(Peak { t_ms: first.0, level_db: first.1 })
 }
 
 /// 在 `t_expect ± tol` 内找最强峰（= 某次反射）。
@@ -94,6 +99,19 @@ mod tests {
         assert!((d.t_ms - 11.0).abs() < 1.5);
         assert!((e.t_ms - 22.0).abs() < 2.0);
         assert!((e.level_db + 6.02).abs() < 0.6, "反射应约 −6 dB，实际 {:.2}", e.level_db);
+    }
+
+    /// **直达必须取"最先"**：反射比直达强时也不能把反射当成直达。
+    #[test]
+    fn direct_is_first_not_strongest() {
+        let fs = 48000.0;
+        // 直达 15.15 ms 振幅 0.3；反射 17.49 ms 振幅 1.0（RS1 的真实情形）
+        let ir = ir_with(&[(15.15, 0.3), (17.49, 1.0)], fs, 0.05);
+        let d = direct_peak(&ir, fs).unwrap();
+        println!("直达取到 {:.2} ms {:.1} dB（应 15.15 ms）", d.t_ms, d.level_db);
+        assert!((d.t_ms - 15.15).abs() < 1.0, "把反射当成直达了：{:.2} ms", d.t_ms);
+        let e = echo_peak(&ir, fs, 17.49, 1.0).unwrap();
+        assert!(e.level_db > 0.0, "反射应强于直达，实际 {:.1} dB", e.level_db);
     }
 
     #[test]

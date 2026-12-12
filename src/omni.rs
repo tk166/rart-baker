@@ -31,6 +31,10 @@ pub struct OmniIr {
     pub direct_s: f64,
     /// 一阶衍射条数（0 = 没算）
     pub n_diffr: usize,
+    /// 多阶镜像探索过的候选数
+    pub nodes: usize,
+    /// 是否因节点预算被截断（**截断就不是完整结果**）
+    pub truncated: bool,
 }
 
 /// 用一阶镜像源生成逐带 IR。
@@ -56,31 +60,95 @@ pub fn simulate_dir(
     mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
 ) -> OmniIr {
+    simulate_dir_order(mesh, absorber, src, rcv, fs, duration_s, dir, aim, 1, 0)
+}
+
+/// 带**多阶镜像**的版本。`order` = 最大反射次数；`node_budget = 0` 用默认值。
+pub fn simulate_dir_order(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    order: u8, node_budget: usize,
+) -> OmniIr {
+    let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
-    let taps = early::first_order(mesh, &groups, src, rcv, &EarlyOpts { c: 343.0, tau_max: duration_s, tol: 1e-3 });
+    let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol: 1e-3 };
+    // BVH 建一次、查多次（建树是毫秒级）
+    let occ = Occluder::new(mesh);
+    let is = early::image_sources(&occ, mesh, &groups, src, rcv, &opts, order.max(1),
+                                  if node_budget == 0 { 200_000 } else { node_budget });
+    // 一阶：用带 Fresnel 修正的候选（高阶仍由 image_sources 给）
+    let (taps, fzs): (Vec<early::EarlyTap>, Vec<[f64; N_BANDS]>) = if order <= 1 {
+        let v = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, 1e-3);
+        (v.iter().map(|(t, _)| t.clone()).collect(), v.into_iter().map(|(_, f)| f).collect())
+    } else {
+        (is.taps, Vec::new())
+    };
     let n = (duration_s * fs) as usize;
     let mut bands = vec![vec![0.0f64; n]; N_BANDS];
 
     // 直达：振幅 ∝ 1/r（单极子），逐带系数 1
-    let d = sub(src, rcv);
+    let d = sub(rcv, src);                       // ⚠️ 方向必须是 **源 → 听点**
     let r = norm(d);
     let dly = r / 343.0;
     let amp = 1.0 / r.max(1e-6);
-    let g_dir = dir.gain(unit(d), aim);          // 直达：声源→接收点
-    splat(&mut bands, fs, dly, g_dir.map(|v| v * amp), n);
+    // ⚠️ `[踩过]` 这里原来写的是 `unit(sub(src, rcv))`（指向**声源**的反方向），
+    // 于是直达查 DAF 查到的是正后方 ⇒ RS1 里多出 −5.7 dB 的假衰减。
+    // RS4 没暴露是因为它的路径都在水平面、水平面前后大致对称；只有直达这一路受影响。
+    let g_dir = dir.gain(unit(d), aim);          // 直达：**声源 → 接收点**
+    // ⚠️ `[必须]` 直达被遮挡时**不能**再发直达 tap。BRAS RS5（衍射场景）里
+    // 源/收分处隔板两侧、直达完全被挡；不判这一下会把一条"本不该存在的直达"混进去。
+    let blocked = occ.blocked_ray(src, unit(d), 1e-9, r - 1e-3, None);
+    if !blocked {
+        splat(&mut bands, fs, dly, g_dir.map(|v| v * amp), n);
+    }
 
-    for t in &taps {
-        let refl = absorber.reflect(t);
-        // 镜面口径：1/(d1+d2) × √((1−s)(1−α))
-        let a = 1.0 / (t.d1 + t.d2).max(1e-6);
-        let g_emit = dir.gain(unit(sub(t.point, src)), aim); // 反射：声源→**反射点**
-        let gain = refl.specular.iter().zip(g_emit).map(|(v, g)| v * a * g).collect::<Vec<_>>();
-        let mut gain = gain;
-        gain.resize(N_BANDS, 0.0);
-        let gain: [f64; N_BANDS] = gain.try_into().unwrap();
+    for (ti, t) in taps.iter().enumerate() {
+        // 逐跳镜面系数连乘（多阶时每跳用自己的材质与入射角）
+        let spec = if t.path.len() > 1 {
+            absorber.specular_path(&t.path, &groups)
+        } else {
+            absorber.reflect(t).specular
+        };
+        // 几何扩散：`image_gain = 1/总路径`（一阶与多阶同口径）
+        let a = t.image_gain;
+        let g_emit = dir.gain(unit(sub(t.point, src)), aim); // 发射方向：声源→**首跳反射点**
+        let fz = fzs.get(ti).copied().unwrap_or([1.0; N_BANDS]);
+        let mut gain = [0.0f64; N_BANDS];
+        for b in 0..N_BANDS { gain[b] = spec[b] * a * g_emit[b] * fz[b] }
         splat(&mut bands, fs, t.delay, gain, n);
     }
-    OmniIr { fs, bands, n_early: taps.len(), direct_s: dly, n_diffr: 0 }
+
+    // ── **散射（档 2）**：Lambert 子 tap，按**功率**叠加（散射相位随机，不相干）
+    // `[口径]` `specular² + scattered = (1−α)` ⇒ 与镜面部分合起来能量守恒。
+    // ⚠️ `[口径未统一]` `diffuse_taps` 的增益是 `ω/(4π)·1/√(d₁d₂)`（面元/辐射度口径），
+    // 与本文件的点源 `1/r` 口径不同，直接混用会差 ~20 倍（实测振幅 16.2 vs 直达 0.085）。
+    // ⇒ **默认关闭**，只保留实现；要用必须先把口径换算写清（`OMNI_SCATTER=1` 可临时打开）。
+    if std::env::var("OMNI_SCATTER").is_ok() {
+        let mut pw = vec![vec![0.0f64; n]; N_BANDS];
+        // ⚠️ `[口径 2026-12-12，二次修正]` `DiffuseTap` 是**方向性**概念：
+        // n_lobes 条 lobe 把**同一份**散射能量按立体角分配，`delay_s` 全部相同。
+        // 直接当 n 条独立脉冲叠加会**相干放大 n 倍**（实测 4.71 vs 直达 0.085 = +35 dB）。
+        //
+        // 而这里是**全向接收**：全向麦克风收到的散射能量 = 该反射的散射总量 `scattered`
+        // （乘点源几何扩散 1/(d₁+d₂)）⇒ **只加一条到达**，方向性留给带 HRTF 的渲染器。
+        for t in &taps {
+            let refl = absorber.reflect(t);
+            let g_emit = dir.gain(unit(sub(t.point, src)), aim);
+            let a = 1.0 / (t.d1 + t.d2).max(1e-12);
+            let pos = t.delay * fs;
+            let i0 = pos.floor() as isize;
+            let f = pos - i0 as f64;
+            for b in 0..N_BANDS {
+                let amp = a * refl.scattered[b].max(0.0).sqrt() * g_emit[b];
+                for (off, w) in [(0isize, 1.0 - f), (1, f)] {
+                    let i = i0 + off;
+                    if i >= 0 && (i as usize) < n { pw[b][i as usize] += (amp * w).powi(2) }
+                }
+            }
+        }
+        for b in 0..N_BANDS { for i in 0..n { if pw[b][i] > 0.0 { bands[b][i] += pw[b][i].sqrt() } } }
+    }
+    OmniIr { fs, bands, n_early: taps.len(), direct_s: dly, n_diffr: 0, nodes: is.nodes, truncated: is.truncated }
 }
 
 /// 把一个（逐带增益的）脉冲写进各带 IR，带线性插值（分数延迟）。
@@ -125,10 +193,393 @@ pub fn simulate_dir_diff(
     base
 }
 
+/// 把一个点对**所有平面组**做至多 `max_k` 次镜像，返回 `(镜像点, 经过的组序列)`。
+///
+/// `[通用性]` 不假设"只有一个地面"：RS5 是 2 组（地面+薄屏），房间是 6~28 组，
+/// 这里全部一视同仁。同位置的镜像会去重（单平面的 x2 等于 x0 那种）。
+pub fn images_of(
+    p: [f64; 3], groups: &[early::PlaneGroup], max_k: u8,
+) -> Vec<([f64; 3], Vec<u32>)> {
+    let mut out: Vec<([f64; 3], Vec<u32>)> = vec![(p, Vec::new())];
+    let mut frontier: Vec<([f64; 3], Vec<u32>)> = vec![(p, Vec::new())];
+    for _ in 0..max_k {
+        let mut next = Vec::new();
+        for (q, path) in &frontier {
+            for (gi, g) in groups.iter().enumerate() {
+                if path.last() == Some(&(gi as u32)) { continue }  // 同面不连续
+                let d = g.normal[0] * q[0] + g.normal[1] * q[1] + g.normal[2] * q[2] - g.offset;
+                let m = [q[0] - 2.0 * d * g.normal[0],
+                         q[1] - 2.0 * d * g.normal[1],
+                         q[2] - 2.0 * d * g.normal[2]];
+                // 去重（同位置 + 同路径长度意义下视为同一个）
+                if out.iter().any(|(o, _)| (o[0]-m[0]).abs() < 1e-6
+                    && (o[1]-m[1]).abs() < 1e-6 && (o[2]-m[2]).abs() < 1e-6) { continue }
+                let mut np = path.clone();
+                np.push(gi as u32);
+                next.push((m, np));
+            }
+        }
+        out.extend(next.iter().cloned());
+        frontier = next;
+    }
+    out
+}
+
+/// 点到三角形的最近距离（用于有限反射面的边缘距离）。
+fn dist_point_seg(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = sub(b, a);
+    let ap = sub(p, a);
+    let d = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if d < 1e-18 { 0.0 } else {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / d).clamp(0.0, 1.0)
+    };
+    norm(sub(p, [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]]))
+}
+
+/// 反射点到该平面组**边界**的距离；点在面内则为 0。
+fn distance_to_group(mesh: &MeshData, g: &early::PlaneGroup, p: [f64; 3]) -> f64 {
+    if early::point_in_group_tri(mesh, g, p, 1e-9).is_some() { return 0.0 }
+    let mut best = f64::INFINITY;
+    for &ti in &g.tris {
+        let t = mesh.tri(ti as usize);
+        for k in 0..3 { best = best.min(dist_point_seg(p, t[k], t[(k + 1) % 3])) }
+    }
+    best
+}
+
+/// **有限反射面的 Fresnel 区修正**（`[实测]` 依据：BRAS RS4 offCenter 的 LS4 = −6.0 dB）
+///
+/// # 物理
+///
+/// 无限面时反射振幅 = 1（相对自由场镜像）。面在**第一 Fresnel 区**里被截断时，
+/// 反射振幅降为 `|F(v)|/√2`，其中
+/// `v = √(2/λ·(1/d₁ + 1/d₂))·Δ`、`Δ` = 反射点到面边缘的距离（面内为 0）。
+///
+/// - `v = 0`（反射点正好在边上）⇒ `|F|/√2 = 0.5` ⇒ **−6.02 dB**
+///   `[实测]` RS4 offCenter LS4 正是 **−6.0 dB**（反射点落在板边 y=−0.340）
+/// - `v ≳ 1.5`（远离边缘）⇒ ≈ 1（无衰减）
+///
+/// ⇒ 这比"把 108 条板边全部当作衍射体"正确得多，而且**50 行就够**。
+fn fresnel_edge_factor(v: f64) -> f64 {
+    let (s_, c_) = rart_core::render::diffraction::fresnel_s_c(v);
+    let re = 0.5 - s_;
+    let im = 0.5 - c_;
+    ((re * re + im * im) / 2.0).sqrt()
+}
+
+/// 一阶反射候选（**含有限面 Fresnel 修正**），逐带返回 (tap, Fresnel 因子)。
+///
+/// `[为什么不用 image_sources 的返回值就够了]` 它要求反射点严格落在面内；
+/// 而 RS4 offCenter 的反射点**正好落在板边**（y=−0.340 = 板与缝的分界），
+/// 于是被整条丢弃、实测却是 −6.0 dB（= 0.5 振幅 = Fresnel 第一区边界值）。
+/// ⇒ 这里把"落在面外但离边不远"的候选也收进来，用 Fresnel 因子连续过渡。
+fn reflective_taps(
+    mesh: &MeshData, groups: &[early::PlaneGroup], occ: &Occluder<'_>,
+    src: [f64; 3], rcv: [f64; 3], duration_s: f64, tol: f64,
+) -> Vec<(early::EarlyTap, [f64; N_BANDS])> {
+    let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol };
+    let mut out: Vec<(early::EarlyTap, [f64; N_BANDS])> = early::image_sources(
+        occ, mesh, groups, src, rcv, &opts, 1, 0).taps
+        .into_iter().map(|t| (t, [1.0; N_BANDS])).collect();
+    for (gi, g) in groups.iter().enumerate() {
+        let n = g.normal;
+        // ⚠️ 必须用**源镜像**与收点的连线求交（源/收都在面同侧时直连线不过平面）
+        let ds = n[0] * src[0] + n[1] * src[1] + n[2] * src[2] - g.offset;
+        let s_img = [src[0] - 2.0 * ds * n[0], src[1] - 2.0 * ds * n[1], src[2] - 2.0 * ds * n[2]];
+        let den = n[0] * (rcv[0] - s_img[0]) + n[1] * (rcv[1] - s_img[1]) + n[2] * (rcv[2] - s_img[2]);
+        if den.abs() < 1e-12 { continue }
+        let tpar = (g.offset - (n[0] * s_img[0] + n[1] * s_img[1] + n[2] * s_img[2])) / den;
+        if !(0.0..=1.0).contains(&tpar) { continue }
+        let x = [s_img[0] + tpar * (rcv[0] - s_img[0]),
+                 s_img[1] + tpar * (rcv[1] - s_img[1]),
+                 s_img[2] + tpar * (rcv[2] - s_img[2])];
+        let d1 = norm(sub(x, src)); let d2 = norm(sub(rcv, x));
+        let tau = (d1 + d2) / 343.0;
+        if tau > duration_s { continue }
+        if out.iter().any(|(t, _)| (t.delay - tau).abs() < 1e-6) { continue }  // 按延迟去重
+        if occ.blocked_ray(src, unit(sub(x, src)), 1e-9, d1 - tol, None) { continue }
+        if occ.blocked_ray(x, unit(sub(rcv, x)), 1e-9, d2 - tol, None) { continue }
+        let gap = distance_to_group(mesh, g, x);
+        // ⚠️ 只有"反射点落在该面**附近**"才有 Fresnel 截断意义：
+        // 用面的自身尺度 √area 做门槛（薄板的 25 mm 侧面 √area≈0.13 ⇒ 门槛 0.065，
+        // 那些"几乎与直达重合"的伪候选会被挡掉；0.68 m 的板面门槛 0.34，offCenter 的边上反射点通过）。
+        let scale = g.area.max(1e-9).sqrt();
+        if gap > 0.5 * scale { continue }
+        let fz: [f64; N_BANDS] = std::array::from_fn(|b| {
+            if gap <= 0.0 { return 1.0 }
+            let lam = 343.0 / CENTERS[b];
+            let v = (2.0 / lam * (1.0 / d1.max(1e-6) + 1.0 / d2.max(1e-6))).sqrt() * gap;
+            fresnel_edge_factor(v)
+        });
+        out.push((early::EarlyTap {
+            delay: tau, direction: unit(sub(rcv, x)),
+            spread_gain: 1.0 / (d1 * d2).sqrt(), image_gain: 1.0 / (d1 + d2).max(1e-12),
+            d1, d2, point: x, group: gi, incidence: 0.0,
+            material: g.material.clone(), path: vec![(gi as u32, 0.0)], order: 1,
+            edge_gap_m: gap,
+        }, fz));
+    }
+    out
+}
+
+/// 校验一条镜像链是否**物理可行**：每个反射点必须落在该平面组的**有限多边形内**。
+///
+/// `[为什么必须]` `[实测]` RS5 里源与收**分处薄屏两侧**，把源镜像过薄屏后得到的点
+/// 与收点几乎重合、且连线**根本不穿过薄屏平面** ⇒ "反射后再衍射"这条链不存在。
+/// 不校验就会给同一个到达（18.22 ms）叠加多条假 tap，把第一个峰抬高 16 dB。
+///
+/// `[通用性]` 与场景无关：任何有限面（板、阵列、墙）都适用；大平面（地面）恒为真。
+fn chain_feasible(
+    groups: &[early::PlaneGroup], mesh: &MeshData, chain: &[u32],
+    start: [f64; 3], end: [f64; 3], tol: f64,
+) -> bool {
+    // `end` 必须是**真实路径的下一个点**（衍射点 q，或对侧端点）。
+    // `[踩过]` 传镜像点本身会让 den = 0，所有链都被判不可行。
+    if chain.is_empty() { return true }
+    let mut imgs = Vec::with_capacity(chain.len() + 1);
+    imgs.push(start);
+    for gi in chain {
+        let g = &groups[*gi as usize];
+        let p = *imgs.last().unwrap();
+        let d = g.normal[0] * p[0] + g.normal[1] * p[1] + g.normal[2] * p[2] - g.offset;
+        imgs.push([p[0] - 2.0 * d * g.normal[0],
+                   p[1] - 2.0 * d * g.normal[1],
+                   p[2] - 2.0 * d * g.normal[2]]);
+    }
+    let mut cur = end;
+    for i in (0..chain.len()).rev() {
+        let g = &groups[chain[i] as usize];
+        let a = imgs[i + 1];
+        let den = g.normal[0] * (cur[0] - a[0]) + g.normal[1] * (cur[1] - a[1]) + g.normal[2] * (cur[2] - a[2]);
+        if den.abs() < 1e-12 { return false }
+        let t = (g.offset - (g.normal[0] * a[0] + g.normal[1] * a[1] + g.normal[2] * a[2])) / den;
+        if !(0.0..=1.0).contains(&t) { return false }
+        let p = [a[0] + t * (cur[0] - a[0]), a[1] + t * (cur[1] - a[1]), a[2] + t * (cur[2] - a[2])];
+        if early::point_in_group_tri(mesh, g, p, tol).is_none() { return false }
+        cur = p;
+    }
+    true
+}
+
+/// 一个"待叠加"的到达：延迟 + 逐带（幅值, 相位）。
+#[derive(Clone, Copy)]
+struct Arrival {
+    d: f64,
+    amp: [f64; N_BANDS],
+    ph: [f64; N_BANDS],
+    /// `true` = 相位确定（直达/镜面/衍射）→ 相干求和；
+    /// `false` = 散射（Lambert 子 tap）→ **按功率相加**（散射相位随机）。
+    coherent: bool,
+}
+
+const CENTERS: [f64; N_BANDS] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+
+/// **相干叠加**：把落在同一时间窗内的到达按复数相加，再取模。
+///
+/// # 为什么要相干（用户定的方向，物理依据明确）
+///
+/// 人耳对**绝对相位**不敏感，但对**相位差造成的幅值变化**（干涉、梳状滤波）极其敏感。
+/// `[实测]` RS5 里 18.22 ms 那一族有 6 条同时到达的路径，非相干相加会把它抬高十几 dB；
+/// 而真实的多路径是相干的——可能相长、也可能相消。
+///
+/// 口径：在第 b 带的中心频率上，把每个到达看成复数 `a·e^{j(φ−ω_c τ)}`；
+/// 时间窗内求和得 `S`，只输出 `|S|`（放在能量重心处）。不同窗之间互不相干
+/// —— 因为它们在带内已被时间分辨，相对相位不再影响可闻结果。
+pub fn synth_coherent(
+    arrivals: &[Arrival], bands: &mut [Vec<f64>], fs: f64, n: usize, window_s: f64,
+) {
+    // ── 先做**不相干**（散射）：按功率逐样本累加，最后开方
+    for b in 0..N_BANDS {
+        let mut pw = vec![0.0f64; n];
+        for a in arrivals.iter().filter(|a| !a.coherent) {
+            let amp = a.amp[b];
+            if amp <= 0.0 { continue }
+            let pos = a.d * fs;
+            let i0 = pos.floor() as isize;
+            let f = pos - i0 as f64;
+            for (off, w) in [(0isize, 1.0 - f), (1, f)] {
+                let i = i0 + off;
+                if i >= 0 && (i as usize) < n { pw[i as usize] += (amp * w).powi(2) }
+            }
+        }
+        for i in 0..n { if pw[i] > 0.0 { bands[b][i] += pw[i].sqrt() } }
+    }
+    // ── 再处理**相干**（直达/镜面/衍射）：窗内复数求和
+    for b in 0..N_BANDS {
+        let mut v: Vec<(f64, f64, f64)> = arrivals.iter()
+            .filter(|a| a.coherent)
+            .map(|a| (a.d, a.amp[b], a.ph[b]))
+            .filter(|(_, a, _)| *a > 0.0)
+            .collect();
+        v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        let w = 2.0 * std::f64::consts::PI * CENTERS[b];
+        let mut k = 0usize;
+        while k < v.len() {
+            let mut m = k;
+            while m + 1 < v.len() && v[m + 1].0 - v[k].0 <= window_s { m += 1 }
+            // 复数求和
+            let (mut re, mut im, mut esum, mut wsum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for &(d, a, ph) in &v[k..=m] {
+                let ang = ph - w * d;
+                re += a * ang.cos();
+                im += a * ang.sin();
+                let e = a * a;
+                esum += e;
+                wsum += e * d;
+            }
+            let mag = (re * re + im * im).sqrt();
+            let dmean = if esum > 0.0 { wsum / esum } else { v[k].0 };
+            if mag > 0.0 { splat(bands, fs, dmean, { let mut g = [0.0; N_BANDS]; g[b] = mag; g }, n) }
+            k = m + 1;
+        }
+    }
+}
+
+/// **通用便宜解 + 相干叠加**：镜像展开 → 单次衍射（复数 UTD）→ 相干求和。
+///
+/// 覆盖 `反射^k → 衍射` 与 `衍射 → 反射^k`；不覆盖交替路径（需束追踪，EVAL01 §18.2）。
+pub fn simulate_dir_diff_image(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    max_k: u8, min_excess: f64,
+) -> OmniIr {
+    let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let groups = early::plane_groups(mesh, 0.5, 1e-3);
+    let occ = Occluder::new(mesh);
+    let ed = edges::extract_edges(mesh, 20.0);
+    let tol = 1e-3;
+    let mut arrivals: Vec<Arrival> = Vec::new();
+    let zero = [0.0f64; N_BANDS];
+
+    // ── 直达（被遮挡则不发）
+    let d0 = sub(rcv, src);
+    let r0 = norm(d0);
+    if !occ.blocked_ray(src, unit(d0), 1e-9, r0 - tol, None) {
+        let g = dir.gain(unit(d0), aim);
+        arrivals.push(Arrival { d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true });
+    }
+
+    // ── 纯镜面反射（一阶）：**有限面 Fresnel 修正**（见 reflective_taps）
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol);
+    let mut n_early = pure.len();
+    for (t, fz) in &pure {
+        let spec = absorber.specular_path(&t.path, &groups);
+        let g = dir.gain(unit(sub(t.point, src)), aim);
+        let a = t.image_gain;
+
+        arrivals.push(Arrival {
+            d: t.delay,
+            amp: std::array::from_fn(|b| spec[b] * a * g[b] * fz[b]),
+            ph: zero, coherent: true,
+        });
+        // ── **散射（档 2）**：Lambert 子 tap，能量口径 = (1−α)·s，不相干
+        //
+        // `[口径]` `Absorber::reflect` 的 `specular = √((1−s)(1−α))`、`scattered = (1−α)s`，
+        // 两者能量相加 = (1−α) ⇒ `specular² + scattered` 恰好守恒，不会凭空多/少能量。
+        if t.order == 1 {
+            let refl = absorber.reflect(t);
+            let normal = groups.get(t.group).map(|g| g.normal).unwrap_or([0.0, 0.0, 1.0]);
+            let lobes = rart_core::render::graph::diffuse_taps(t, &refl, normal, n_lobes, 0x5EED);
+            for dt in &lobes {
+                arrivals.push(Arrival {
+                    d: dt.delay_s,
+                    amp: std::array::from_fn(|b| dt.gain[b] * g[b]),
+                    ph: zero, coherent: false,
+                });
+            }
+        }
+    }
+
+    // ── 衍射（含镜像对）：复数 UTD 系数
+    let srcs = images_of(src, &groups, max_k);
+    let rcvs = images_of(rcv, &groups, max_k);
+    let mut n_diff = 0usize;
+    for (si, sg) in &srcs {
+        for (ri, rg) in &rcvs {
+            let mut exclude: Vec<u32> = Vec::new();
+            for gi in sg.iter().chain(rg.iter()) {
+                if let Some(g) = groups.get(*gi as usize) { exclude.extend_from_slice(&g.tris) }
+            }
+            // 逐带反射系数乘积（这一对镜像经过的面）
+            let mut refl = [1.0f64; N_BANDS];
+            for gi in sg.iter().chain(rg.iter()) {
+                let mat = groups.get(*gi as usize).map(|g| g.material.as_str()).unwrap_or("");
+                let mi = absorber.index_of(mat);
+                for b in 0..N_BANDS {
+                    let a = absorber.alpha_banded(mi, b, 0.0);
+                    refl[b] *= (1.0 - a).clamp(0.0, 1.0).sqrt();
+                }
+            }
+            let require_shadow = sg.is_empty() && rg.is_empty();
+            let check = |q: [f64; 3]| -> bool {
+                chain_feasible(&groups, mesh, sg, src, q, tol)
+                    && chain_feasible(&groups, mesh, rg, rcv, q, tol)
+            };
+            let paths = edges::diffraction_paths_checked(
+                &occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &check);
+            for pth in &paths {
+                let geo = rart_core::render::diffraction::WedgeGeom {
+                    n: pth.wedge_n, s: pth.s, r: pth.r, phi_s: pth.phi_s, phi_r: pth.phi_r,
+                };
+                // 发射方向 = 源 → 衍射点（指向性按它取）
+                let g_emit = dir.gain(unit(sub(pth.point, src)), aim);
+                let mut amp = [0.0f64; N_BANDS];
+                let mut ph = [0.0f64; N_BANDS];
+                for b in 0..N_BANDS {
+                    let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
+                    let (re, im) = geo.diffracted_over_free(k);
+                    let mag = (re * re + im * im).sqrt();
+                    amp[b] = mag / pth.length.max(1e-6) * refl[b] * g_emit[b];
+                    ph[b] = im.atan2(re);
+                }
+                arrivals.push(Arrival { d: pth.length / 343.0, amp, ph, coherent: true });
+                n_diff += 1;
+            }
+        }
+    }
+
+    if std::env::var("OMNI_DEBUG").is_ok() {
+        eprintln!("[arrivals] {} 条（coherent {} / incoherent {}）",
+            arrivals.len(),
+            arrivals.iter().filter(|a| a.coherent).count(),
+            arrivals.iter().filter(|a| !a.coherent).count());
+        let mut v: Vec<_> = arrivals.iter().map(|a| (a.d * 1e3, a.amp[3], a.coherent)).collect();
+        v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        for (t, amp, coh) in v.iter().take(14) {
+            eprintln!("   {:7.2} ms  amp(1kHz)={:.3e}  {}", t, amp, if *coh { "相干" } else { "散射" });
+        }
+    }
+    let n = (duration_s * fs) as usize;
+    let mut bands = vec![vec![0.0f64; n]; N_BANDS];
+    if std::env::var("OMNI_DEBUG").is_ok() {
+        eprintln!("[arrivals] {} 条（coherent {} / incoherent {}）",
+            arrivals.len(),
+            arrivals.iter().filter(|a| a.coherent).count(),
+            arrivals.iter().filter(|a| !a.coherent).count());
+        let mut v: Vec<_> = arrivals.iter().map(|a| (a.d * 1e3, a.amp[3], a.coherent)).collect();
+        v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        for (t, amp, coh) in v.iter().take(14) {
+            eprintln!("   {:7.2} ms  amp(1kHz)={:.3e}  {}", t, amp, if *coh { "相干" } else { "散射" });
+        }
+    }
+    // 窗宽：可用环境变量扫（倍频程带在 1 kHz 的相关时间约 1.4 ms）
+    let win_ms: f64 = std::env::var("OMNI_WIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    synth_coherent(&arrivals, &mut bands, fs, n, win_ms * 1e-3);
+    n_early += 0;
+    OmniIr { fs, bands, n_early, direct_s: r0 / 343.0, n_diffr: n_diff, nodes: 0, truncated: false }
+}
+
 fn splat(bands: &mut [Vec<f64>], fs: f64, t_s: f64, gain: [f64; N_BANDS], n: usize) {
     let pos = t_s * fs;
     let i0 = pos.floor() as isize;
     let f = pos - i0 as f64;
+    if std::env::var("OMNI_DEBUG").is_ok() {
+        eprintln!("[splat] t={:.4} ms  pos={:.3}  f={:.3}  1-f={:.3}  gain={:?}  样本数={}",
+                  t_s * 1e3, pos, f, 1.0 - f,
+                  gain.iter().map(|v| (*v * 1e4).round() / 1e4).collect::<Vec<_>>(), n);
+        eprintln!("         → 写入 i={} (+{:.6}) 与 i={} (+{:.6})（band3 合计 {:.6}）",
+                  i0, gain[3] * (1.0 - f), i0 + 1, gain[3] * f, gain[3]);
+    }
     for (b, buf) in bands.iter_mut().enumerate() {
         for (off, w) in [(0isize, 1.0 - f), (1, f)] {
             let i = i0 + off;
@@ -142,4 +593,142 @@ fn norm(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }
 fn unit(a: [f64; 3]) -> [f64; 3] {
     let n = norm(a);
     if n < 1e-12 { [1.0, 0.0, 0.0] } else { [a[0] / n, a[1] / n, a[2] / n] }
+}
+
+/// **统计晚场尾**：按 Sabine `T60_b` 生成指数衰减噪声，电平由**扩散场功率平衡**定。
+///
+/// # 为什么需要它
+///
+/// `omni` 只出早场（直达 + 多阶镜像 + 衍射 + 散射）。房间类场景的 `T20` / `EDT`
+/// 由**衰减斜率**决定，而镜像源要覆盖 2 s 衰减需要 60+ 阶 ⇒ 不可能。
+/// 混合做法（几何早场 + 统计晚场）是标准解，代价是**晚场不是逐条路径算出来的**。
+///
+/// # 电平口径（不是拍的）
+///
+/// 点声源在房间内的**直达**能量密度 `w_dir = W/(4πr²c)`；
+/// 扩散场总能量密度 `w_diff = 4W/(A_b c)`（`A_b = Σ α_b S`）。
+/// 两者之比
+///
+/// ```text
+/// R_b = w_diff / w_dir = 16π r² / A_b
+/// ```
+///
+/// ⇒ 晚场总能量 = 直达能量 × `R_b`。**这个比与声源绝对标定无关**，所以能直接比
+/// `T20`/`C80`/`D50` 这类对整体电平不敏感的量。
+///
+/// # 与早场的衔接
+///
+/// 尾从 `tail_start` 起加（默认 0.12 s，> `C80` 的 80 ms），用 40 ms 升余弦渐入，
+/// 最后**重新归一**到目标能量 ⇒ 渐入不会改变能量账。
+/// 早场超过 `tail_start` 的部分**保留**（少算比重复算安全：镜像源在 0.12 s 后本来稀疏）。
+///
+/// 返回实际使用的 `(tail_start, T60_b)` 供打印。
+pub fn append_statistical_tail(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    bands: &mut [Vec<f64>], fs: f64, tail_start: f64, t_direct: f64,
+) -> (f64, [f64; N_BANDS]) {
+    append_statistical_tail_t60(mesh, absorber, src, rcv, bands, fs, tail_start, t_direct, None)
+}
+
+/// 同 [`append_statistical_tail`]，但可用 `t60_override` **指定逐带衰减时间**。
+///
+/// # 为什么要能指定（这是"变体 B"）
+///
+/// 纯预测（Sabine）会把**材质管线的偏差**和**几何/能量分配**混在一起，分不清责任：
+///
+/// | 变体 | `T60_b` 来源 | 只该用来验 |
+/// |---|---|---|
+/// | **A 纯预测** | Sabine（fitted α）| `T20`/`EDT`（考材质与体积/面积） |
+/// | **B 给定衰减** | **实测 `T20_b`** | `C80`/`D50`（考早场几何 + 晚场电平的功率平衡）|
+///
+/// 在 B 里 `T20` 是**给定的**，所以**不许**再用它当验证结论（否则就是自证）。
+#[allow(clippy::too_many_arguments)]
+pub fn append_statistical_tail_t60(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    bands: &mut [Vec<f64>], fs: f64, tail_start: f64, t_direct: f64,
+    t60_override: Option<[f64; N_BANDS]>,
+) -> (f64, [f64; N_BANDS]) {
+    let n = bands.first().map_or(0, |b| b.len());
+    if n == 0 { return (tail_start, [f64::NAN; N_BANDS]) }
+
+    // ── ① 逐材质面积 → 等效吸声面积 A_b → Sabine T60_b
+    let areas_map = rart_core::geom::csg::areas_by_material(mesh);
+    let names = &absorber.names;
+    let areas: Vec<f64> = names.iter().map(|m| areas_map.get(m).copied().unwrap_or(0.0)).collect();
+    let surface: f64 = areas.iter().sum();
+    if surface <= 0.0 { return (tail_start, [f64::NAN; N_BANDS]) }
+    // 体积：闭合腔 = (1/3)∮ x·n dA
+    let volume = mesh_volume(mesh).abs().max(1e-9);
+    let late = rart_core::render::late::LateField::new(volume, surface, &areas, absorber, 343.0);
+
+    // ── ② 逐带：直达能量 → 目标晚场总能量
+    let dist = norm(sub(rcv, src)).max(1e-6);
+    let i0 = (tail_start * fs) as usize;
+    let mut t60 = [f64::NAN; N_BANDS];
+    for b in 0..N_BANDS {
+        let a_b = late.absorption_area[b];
+        let t = t60_override.map(|v| v[b]).filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| late.t60_band(b));
+        t60[b] = t;
+        if !(a_b > 0.0) || !(t > 0.0) || !t.is_finite() { continue }
+        let r = 16.0 * std::f64::consts::PI * dist * dist / a_b; // 晚场/直达 能量比
+        // 直达能量：**在直达到达时刻**取 ±0.5 ms 的能量（⚠️ 不能取 `[..1ms]`：
+        // 直达在 5–13 ms 才到，前 1 ms 是静音 ⇒ 会算出 0 而整条尾被跳过）
+        let c = (t_direct * fs) as usize;
+        let w = ((0.0005 * fs) as usize).max(2);
+        let lo = c.saturating_sub(w);
+        let hi = (c + w).min(n);
+        let e_dir: f64 = if hi > lo { bands[b][lo..hi].iter().map(|v| v * v).sum() } else { 0.0 };
+        if !(e_dir > 0.0) { continue }
+        let e_target = e_dir * r;
+
+        // ── ③ 生成指数衰减噪声：每样本期望能量 = e0·exp(-2t/τ)
+        let tau = t / (1e6f64).ln();
+        let m = n - i0;
+        if m < 8 { continue }
+        // ⚠️ `env2` 是**能量**包络：`τ = T60/ln(1e6)` 已经是"能量降 60 dB"的时间常数，
+        // 所以只能是 `exp(-t/τ)`。写成 `exp(-2t/τ)` 会让衰减**快一倍**（T60 减半）——
+        // 实测过：设 2.07 s 量到 1.03 s。
+        let mut env2 = Vec::with_capacity(m);
+        let mut sum = 0.0;
+        for k in 0..m {
+            let tt = k as f64 / fs;
+            let v = (-tt / tau).exp();
+            env2.push(v);
+            sum += v;
+        }
+        if sum <= 0.0 { continue }
+        let e0 = e_target / sum; // 每样本能量（不含渐入）
+        // 40 ms 升余弦渐入
+        let ramp_n = ((0.040 * fs) as usize).min(m);
+        let mut ramp = vec![1.0f64; m];
+        for (k, rv) in ramp.iter_mut().enumerate().take(ramp_n) {
+            let x = k as f64 / ramp_n as f64;
+            *rv = 0.5 - 0.5 * (std::f64::consts::PI * x).cos();
+        }
+        // 渐入后重新归一（能量账不变）
+        let sum_r: f64 = (0..m).map(|k| env2[k] * ramp[k] * ramp[k]).sum();
+        let scale = if sum_r > 0.0 { (e_target / sum_r).sqrt() } else { 0.0 };
+
+        // 固定种子 ⇒ 同一输入可复现（避免"每次跑出不同的 T20"）
+        let mut s: u64 = 0x9E3779B97F4A7C15 ^ (b as u64 + 1).wrapping_mul(0x2545F4914F6CDD1D);
+        for k in 0..m {
+            s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+            let u = ((s.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
+            let v = u * scale * (env2[k] * ramp[k]).sqrt();
+            bands[b][i0 + k] += v;
+        }
+    }
+    (tail_start, t60)
+}
+
+/// 闭合网格体积：`(1/3)∮ x·n dA`（外向法向为正；取绝对值以容忍朝向反向）。
+fn mesh_volume(m: &MeshData) -> f64 {
+    let mut v = 0.0;
+    for t in 0..m.faces.len() {
+        let [a, b, c] = m.tri(t);
+        let cr = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+        v += (a[0] * cr[0] + a[1] * cr[1] + a[2] * cr[2]) / 6.0;
+    }
+    v
 }

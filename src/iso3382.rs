@@ -25,6 +25,17 @@ use rart_core::metrics as m;
 /// 标准倍频程中心（ISO 3382-1 的有效范围；63 Hz 按标准为可选）。
 pub const BANDS: [f64; 7] = [63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
 
+/// **1/3 倍频程中心，80 Hz … 16 kHz**——与 BRAS 官方 `Evaluation_CR*.txt` 的频带完全一致。
+///
+/// `[为什么必须单独列]` 官方 txt 是 1/3 倍频程（`bandsPerOctave = 3`、
+/// `frequencyRange = [80 16000]`，见 `calculateRoomAcousticParameters.m`）。
+/// 用 1 倍频程去比会同时错在带宽与中心频率上，Δ 里分不清是"我们算错"还是"口径不同"。
+pub const BANDS_THIRD: [f64; 24] = [
+    80.0, 100.0, 125.0, 155.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0,
+    1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6350.0, 8000.0, 10000.0,
+    12500.0, 16000.0,
+];
+
 /// 单个测点、单个频段的标准参数。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct BandParams {
@@ -63,9 +74,17 @@ pub struct BandStat {
 ///
 /// `fs` 采样率；`calib` 若为 `None`，`G` 为相对值（明确标注，不假装是绝对值）。
 pub fn point_from_ir(name: &str, ir: &[f64], fs: f64) -> PointParams {
-    let bands = BANDS.iter().map(|&fc| {
+    point_from_ir_bands(name, ir, fs, &BANDS, 1.0)
+}
+
+/// 与 [`point_from_ir`] 相同，但**频带与分数带宽可指定**（如 1/3 倍频程对 BRAS）。
+///
+/// `fraction = 1.0` 是倍频程，`1.0/3.0` 是 1/3 倍频程（`Q = 1/(2·sinh(ln2/2·BW))`）。
+pub fn point_from_ir_bands(name: &str, ir: &[f64], fs: f64, band_list: &[f64], fraction: f64) -> PointParams {
+    let bands = band_list.iter().map(|&fc| {
         // ⚠️ 逐带在该带**滤波后的 IR** 上算（不能在全带上算完再拆，两者结果不同）
-        let x = m::octave_filter(ir, fs, fc);
+        // ⚠️ **零相位**：因果滤波的拖尾会冒充房间衰减（实测两端偏 +20~33 %，中频仅 1–2 %）
+        let x = m::fractional_octave_filter_zero_phase(ir, fs, fc, fraction);
         BandParams {
             band_hz: fc,
             t30_s: m::t30(&x, fs),
@@ -91,7 +110,16 @@ pub fn point_from_ir(name: &str, ir: &[f64], fs: f64) -> PointParams {
 /// ⚠️ 与实测侧的口径差：实测是先宽带再逐带滤波，这里是逐带合成 —— GA 的常规做法，
 /// 对脉冲序列的时域参数影响可忽略，但不是数学等价（见 `omni.rs` 文档）。
 pub fn point_from_band_irs(name: &str, band_irs: &[Vec<f64>], fs: f64) -> PointParams {
-    let bands = BANDS.iter().enumerate().map(|(i, &fc)| {
+    point_from_band_irs_with(name, band_irs, fs, &crate::DEFAULT_BANDS_HZ)
+}
+
+/// 逐带 IR 版本，**频带中心显式给出**。
+///
+/// ⚠️ `[踩过 2026-12-12]` 原来这里按 [`BANDS`]（**63 Hz 起 7 个**）贴标签，
+/// 而 `sim-rs` 输出的是 **125 Hz 起 6 个** ⇒ 每条指标都**错一格**
+/// （125 Hz 的数被记成 63 Hz，4000 Hz 的数丢了）。频带必须由调用方给。
+pub fn point_from_band_irs_with(name: &str, band_irs: &[Vec<f64>], fs: f64, band_list: &[f64]) -> PointParams {
+    let bands = band_list.iter().enumerate().map(|(i, &fc)| {
         let x = band_irs.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
         BandParams {
             band_hz: fc,

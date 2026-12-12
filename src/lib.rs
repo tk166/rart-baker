@@ -32,7 +32,9 @@ pub mod preflight;
 pub mod report;
 
 pub use error::{BakerError, Stage};
-pub use iso3382::{aggregate, point_from_band_irs, point_from_ir, BandParams, BandStat, PointParams, BANDS as ISO_BANDS};
+pub use iso3382::{aggregate, point_from_band_irs, point_from_band_irs_with, point_from_ir,
+                  point_from_ir_bands, BandParams, BandStat, PointParams,
+                  BANDS as ISO_BANDS, BANDS_THIRD};
 pub use preflight::{Finding, Report as PreflightReport, Severity as PreSeverity};
 pub use pipeline::{build, check_bundle, level_tilt, require_ok, t60_vs_analytic,
                    BuildOpts, BuildOutcome, Gate, Severity, T60Row, TiltRow, Verdict};

@@ -4,6 +4,7 @@
 //! 这样"复用已有工作"与"新增骨架"互不干扰。
 
 use std::path::Path;
+use rart_baker::iso3382::{BandParams, BandStat, BANDS_THIRD};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -102,7 +103,8 @@ fn cmd_compare(args: &[String]) -> i32 {
     let Ok(bytes) = std::fs::read(sim) else { eprintln!("❌ 读 {sim} 失败"); return 1 };
     let Ok(sw) = rart_baker::wavread::read_wav_mono(&bytes) else { eprintln!("❌ 解析 {sim} 失败"); return 1 };
     let sim_p = if sw.channels.len() >= 6 {
-        rart_baker::point_from_band_irs("sim(逐带)", &sw.channels, sw.fs)
+        rart_baker::point_from_band_irs_with("sim(逐带)", &sw.channels, sw.fs,
+                                             &rart_baker::DEFAULT_BANDS_HZ)
     } else {
         rart_baker::point_from_ir("sim", &sw.mono, sw.fs)
     };
@@ -111,7 +113,8 @@ fn cmd_compare(args: &[String]) -> i32 {
     println!("实测 {} 个测点（均值 ± 空间标准差）  vs  仿真 1 条", meas.len());
     println!("{:>7}{:>20}{:>16}{:>10}   {:>20}{:>16}{:>10}", "band", "实测 T30", "仿真 T30", "差", "实测 C80", "仿真 C80", "差");
     for (i, m) in mst.iter().enumerate() {
-        let s = &sim_p.bands[i];
+        // ⚠️ 实测 7 带（63…4000）、仿真 6 带（125…4000）⇒ 必须防越界并按**频率**对齐
+        let Some(s) = sim_p.bands.iter().find(|b| (b.band_hz - m.band_hz).abs() < 0.5) else { continue };
         println!("{:>7.0}{:>20}{:>16}{:>10.2}   {:>20}{:>16}{:>10.2}",
             m.band_hz,
             format!("{:.2}±{:.2}", m.mean.t30_s, m.std.t30_s), format!("{:.2}", s.t30_s),
@@ -120,8 +123,8 @@ fn cmd_compare(args: &[String]) -> i32 {
             s.c80_db - m.mean.c80_db);
     }
     println!("\n{:>7}{:>16}{:>16}{:>10}{:>14}{:>14}", "band", "实测 D50", "仿真 D50", "", "实测 Ts ms", "仿真 Ts ms");
-    for (i, m) in mst.iter().enumerate() {
-        let s = &sim_p.bands[i];
+    for (m) in mst.iter() {
+        let Some(s) = sim_p.bands.iter().find(|b| (b.band_hz - m.band_hz).abs() < 0.5) else { continue };
         println!("{:>7.0}{:>16}{:>16}{:>10}{:>14}{:>14}", m.band_hz,
             format!("{:.2}", m.mean.d50), format!("{:.2}", s.d50), "",
             format!("{:.1}", m.mean.ts_ms), format!("{:.1}", s.ts_ms));
@@ -178,14 +181,49 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         None => rart_core::render::directivity::Directivity::omni(),
     };
     let aim = get("--aim").and_then(p3).unwrap_or([1.0, 0.0, 0.0]);
-    if !dir.is_omni() { println!("声源指向性：{}，朝向 {:?}", dir.source, aim) }
+    if !dir.is_omni() {
+        println!("声源指向性：{}，朝向 {:?}", dir.source, aim);
+        // 诊断：直达方向的局部角与逐带 DAF，便于与网格直接对照
+        let to_rcv = [rcv[0]-src[0], rcv[1]-src[1], rcv[2]-src[2]];
+        let (laz, lel) = rart_core::render::directivity::to_local_angles(to_rcv, aim);
+        let gl = dir.gain(to_rcv, aim);
+        println!("  直达方向局部角 az={laz:+.1}° el={lel:+.1}°，DAF 逐带: {}",
+                 gl.iter().map(|v| format!("{:+.1}", 20.0 * v.max(1e-12).log10()))
+                   .collect::<Vec<_>>().join(" "));
+    }
+    let order: u8 = get("--order").and_then(|v| v.parse().ok()).unwrap_or(1);
     let min_excess: Option<f64> = get("--diffraction").and_then(|v| v.parse().ok());
-    let ir = match min_excess {
+    let diff_img: Option<u8> = get("--diff-image").and_then(|v| v.parse().ok());
+    let ir = match (diff_img, min_excess) {
+        (Some(k), _) => rart_baker::omni::simulate_dir_diff_image(
+            &m, &ab, src, rcv, fs, dur, &dir, aim, k, 0.001),
+        _ => match min_excess {
         Some(mx) => rart_baker::omni::simulate_dir_diff(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
-        None => rart_baker::omni::simulate_dir(&m, &ab, src, rcv, fs, dur, &dir, aim),
+        None => rart_baker::omni::simulate_dir_order(&m, &ab, src, rcv, fs, dur, &dir, aim, order, 0),
+        },
     };
+    if order > 1 {
+        println!("多阶镜像：阶 ≤{order}，{} 条反射，探索 {} 个候选{}",
+                 ir.n_early, ir.nodes, if ir.truncated { "（⚠️ 触节点预算，结果不完整）" } else { "" });
+    }
     if ir.n_diffr > 0 { println!("一阶衍射 tap：{} 条（min excess {} m）", ir.n_diffr, min_excess.unwrap_or(0.0)) }
     println!("平面组/一阶反射 {} 条，直达 {:.2} ms", ir.n_early, ir.direct_s * 1e3);
+    // ── 统计晚场尾（房间类场景才需要；自由场板类不要开）
+    let mut ir = ir;
+    if args.iter().any(|a| a == "--room-tail") {
+        let start: f64 = get("--tail-start").and_then(|v| v.parse().ok()).unwrap_or(0.12);
+        // `--tail-t60 a,b,c,d,e,f`：**给定**逐带 T60（变体 B：只验 C80/D50）
+        let ovr: Option<[f64; 6]> = get("--tail-t60").and_then(|v| {
+            let t: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (t.len() == 6).then(|| [t[0], t[1], t[2], t[3], t[4], t[5]])
+        });
+        let (st, t60) = rart_baker::omni::append_statistical_tail_t60(
+            &m, &ab, src, rcv, &mut ir.bands, fs, start, ir.direct_s, ovr);
+        if ovr.is_some() { println!("⚠️ T60 由外部给定（变体 B）⇒ T20/EDT 是被给定的，不能当验证结论"); }
+        println!("统计晚场：从 {:.0} ms 起，T60 = {}", st * 1e3,
+                 t60.iter().map(|v| format!("{:.2}", v)).collect::<Vec<_>>().join(" / "));
+        println!("  （125…4000 Hz；电平按扩散功率平衡 16πr²/A_b，不含空气吸收）");
+    }
     // 逐带 IR 直接写进 WAV（比较时按带独立算参）
     let mut chans: Vec<Vec<f32>> = Vec::new();
     for b in &ir.bands { chans.push(b.iter().map(|v| *v as f32).collect()) }
@@ -219,7 +257,19 @@ fn rart_spatial_wav(chans: &[Vec<f32>], fs: f64) -> Vec<u8> {
 ///
 /// 自动把一组 IR 当成"多个测点"，报**均值 + 空间标准差**。
 fn cmd_eval(args: &[String]) -> i32 {
-    let paths: Vec<String> = args.iter().skip(1).filter(|a| !a.starts_with("--")).cloned().collect();
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).map(String::as_str));
+    // `--third-octave`：与 BRAS 官方 txt 的频带口径对齐（1/3 倍频程，80 Hz…16 kHz）
+    let third = args.iter().any(|a| a == "--third-octave");
+    // `--band-irs`：输入是 `sim-rs` 输出的**逐带 IR**（6 声道 = 125…4000 Hz），不要再滤波
+    let band_irs = args.iter().any(|a| a == "--band-irs");
+    let against = get("--against").map(str::to_string);
+    // 位置参数 = 路径；但 `--against <file>` 的**值**也是位置参数形态，要排除
+    let mut skip_next = false;
+    let paths: Vec<String> = args.iter().skip(1).filter(|a| {
+        if skip_next { skip_next = false; return false }
+        if *a == "--against" { skip_next = true; return false }
+        !a.starts_with("--")
+    }).cloned().collect();
     if paths.is_empty() {
         eprintln!("用法: rart-baker eval <rir.wav | dir>...   （可给多个，按多测点统计）");
         return 2
@@ -248,8 +298,18 @@ fn cmd_eval(args: &[String]) -> i32 {
             Err(e) => { eprintln!("❌ {}: {e}", f.display()); return 1 }
         };
         let name = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        points.push(rart_baker::point_from_ir(&name, &w.mono, w.fs));
-        println!("读入 {name}：{:.2} s @ {:.0} Hz", w.mono.len() as f64 / w.fs, w.fs);
+        // 官方 txt 是 1/3 倍频程 ⇒ 必须用同一组中心频率与同一分数带宽
+        let p = if band_irs {
+            // 逐带 IR：每个声道已经是该带的信号，**不能**再滤波（会二次滤）
+            let ch: Vec<Vec<f64>> = w.channels.clone();
+            rart_baker::point_from_band_irs_with(&name, &ch, w.fs, &rart_baker::DEFAULT_BANDS_HZ)
+        } else if third {
+            rart_baker::point_from_ir_bands(&name, &w.mono, w.fs, &BANDS_THIRD, 1.0 / 3.0)
+        } else {
+            rart_baker::point_from_ir(&name, &w.mono, w.fs)
+        };
+        points.push(p);
+        if points.len() <= 3 { println!("读入 {name}：{:.2} s @ {:.0} Hz", w.mono.len() as f64 / w.fs, w.fs) }
     }
 
     let stats = rart_baker::aggregate(&points);
@@ -267,10 +327,65 @@ fn cmd_eval(args: &[String]) -> i32 {
                  f(s.mean.ts_ms, s.std.ts_ms),
                  f(s.mean.g_db, s.std.g_db));
     }
-    println!("\n口径：ISO 3382-1:2009；逐倍频程在该带滤波后的 IR 上计算；T30 = −5…−35 dB 斜率按 60 dB 外推。");
+    if let Some(at) = &against {
+        if let Err(e) = print_against(&stats, at) { eprintln!("❌ 对照 {at}: {e}"); return 1 }
+    }
+    println!("\n口径：ISO 3382-1:2009；逐{}在该带滤波后的 IR 上计算；T30 = −5…−35 dB 斜率按 60 dB 外推。",
+             if third { "1/3 倍频程" } else { "倍频程" });
     println!("⚠️ G 未标定 ⇒ 是**相对值**（相对本场 63 Hz 带），不能与文献的绝对 G 直接比。");
     println!("⚠️ ISO 3382-1 无 T60 参数；若旧报告写 T60，其实指的是 T30。");
     0
+}
+
+/// 与 BRAS 官方 `Evaluation_CR*.txt` 逐带对照（两行：频率、数值）。
+///
+/// # 判据的性质（重要）
+///
+/// 官方数值是**对全部实测 RIR 取平均**的 1/3 倍频程参数，与我们的实现**完全独立**
+/// ⇒ 这条对照是**独立证据**，不是"拿同一个错误前提校验自己"。
+fn print_against(stats: &[BandStat], path: &str) -> Result<(), String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut lines = txt.lines().filter(|l| !l.trim().is_empty());
+    let freqs: Vec<f64> = lines.next().ok_or("缺频率行")?.split(',')
+        .filter_map(|v| v.trim().parse().ok()).collect();
+    let vals: Vec<f64> = lines.next().ok_or("缺数值行")?.split(',')
+        .filter_map(|v| v.trim().parse().ok()).collect();
+    if freqs.len() != vals.len() || freqs.is_empty() { return Err("两行列数不一致".into()) }
+    // 从文件名判参数（官方每个参数一个文件）
+    let up = path.to_ascii_uppercase();
+    let (label, pick): (&str, fn(&BandParams) -> f64) = if up.contains("T20") {
+        ("T20 s", |b| b.t20_s)
+    } else if up.contains("T30") {
+        ("T30 s", |b| b.t30_s)
+    } else if up.contains("EDT") {
+        ("EDT s", |b| b.edt_s)
+    } else if up.contains("C80") {
+        ("C80 dB", |b| b.c80_db)
+    } else if up.contains("D50") {
+        // ⚠️ 官方 `Evaluation_CR*_D50.txt` 是**百分比**（44.157 …），我们是 0…1 比值
+        ("D50 %", |b| b.d50 * 100.0)
+    } else {
+        return Err(format!("认不出参数：{path}"))
+    };
+    println!("\n=== 对照官方 {label}（{path}）===");
+    println!("{:>7}{:>12}{:>12}{:>10}{:>8}", "band", "官方", "我们", "Δ", "Δ%");
+    let (mut n, mut sum, mut worst) = (0usize, 0.0f64, 0.0f64);
+    for s in stats {
+        let Some(i) = freqs.iter().position(|f| (*f - s.band_hz).abs() < 0.5) else { continue };
+        let ours = pick(&s.mean);
+        let off = vals[i];
+        if !ours.is_finite() || !off.is_finite() { continue }
+        let d = ours - off;
+        let pct = if off.abs() > 1e-9 { 100.0 * d / off } else { f64::NAN };
+        println!("{:>7.0}{:>12.3}{:>12.3}{:>+10.3}{:>+8.1}", s.band_hz, off, ours, d, pct);
+        n += 1; sum += d.abs(); worst = worst.max(d.abs());
+    }
+    if n > 0 {
+        println!("平均 |Δ| = {:.3}，最大 |Δ| = {:.3}（{n} 带）", sum / n as f64, worst);
+    } else {
+        println!("（没有可对照的频带）");
+    }
+    Ok(())
 }
 
 /// `rart-baker build <mesh.obj> --materials <csv> -o <bundle_dir>`：**一键烘焙**。
