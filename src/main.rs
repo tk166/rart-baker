@@ -17,6 +17,7 @@ fn main() {
         Some("echo") => cmd_echo(&args),
         Some("compare") => cmd_compare(&args),
         Some("sim-rs") => cmd_sim_rs(&args),
+        Some("sim-rt") => cmd_sim_rt(&args),
         _ => rart_baker::legacy::run(args),
     };
     std::process::exit(code);
@@ -229,6 +230,80 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     for b in &ir.bands { chans.push(b.iter().map(|v| *v as f32).collect()) }
     let out_a = rart_spatial_wav(&chans, fs);
     match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}（6 声道 = 6 个倍频程）"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
+}
+
+/// `rart-baker sim-rt <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z`
+///
+/// **射线追踪 → 能量直方图 → ISO 参数**（一次求解出 T20/EDT/C80/D50/Ts）。
+/// 与 `sim-rs`（镜像 + 统计尾）的区别：不再需要"深阶镜像"与"Sabine 尾"，
+/// 散射能量按真实碰撞在**时间上铺开**。
+fn cmd_sim_rt(args: &[String]) -> i32 {
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).map(String::as_str));
+    let p3 = |s: &str| -> Option<[f64; 3]> {
+        let t: Vec<f64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (t.len() == 3).then(|| [t[0], t[1], t[2]])
+    };
+    let (Some(mesh), Some(mats), Some(src), Some(rcv)) =
+        (args.get(1), get("--materials"), get("--src"), get("--rcv")) else {
+        eprintln!("用法: rart-baker sim-rt <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z");
+        eprintln!("      [--rays 200000] [--dt 0.001] [--t-max 4] [--r-det 0.5] [--seed 1234]");
+        eprintln!("      [--random-incidence] [--csv out.csv]");
+        return 2
+    };
+    let (Some(src), Some(rcv)) = (p3(src), p3(rcv)) else { eprintln!("❌ 坐标格式应是 x,y,z"); return 2 };
+
+    let m = match rart_core::geom::obj::load_obj(std::path::Path::new(mesh)) {
+        Ok(m) => m, Err(e) => { eprintln!("❌ 读 OBJ: {e}"); return 1 }
+    };
+    let mats_obj = match rart_baker::load_materials_csv_pub(std::path::Path::new(mats)) {
+        Ok(x) => x, Err(e) => { eprintln!("❌ {e}"); return 1 }
+    };
+    let names: Vec<String> = mats_obj.materials.keys().cloned().collect();
+    let alpha: Vec<[f64; 6]> = names.iter().map(|n| {
+        let mm = &mats_obj.materials[n];
+        let mut r = [0.0; 6];
+        for b in 0..6 { r[b] = mm.absorption.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
+        r
+    }).collect();
+    let scatter: Vec<[f64; 6]> = names.iter().map(|n| {
+        let mm = &mats_obj.materials[n];
+        let mut r = [0.0; 6];
+        for b in 0..6 { r[b] = mm.scattering.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
+        r
+    }).collect();
+    let ab = rart_core::room::absorption::Absorber::new(names, alpha).with_scatter(scatter);
+
+    let opts = rart_baker::rt::RtOpts {
+        rays: get("--rays").and_then(|v| v.parse().ok()).unwrap_or(200_000),
+        dt: get("--dt").and_then(|v| v.parse().ok()).unwrap_or(0.001),
+        t_max: get("--t-max").and_then(|v| v.parse().ok()).unwrap_or(4.0),
+        max_bounces: get("--max-bounces").and_then(|v| v.parse().ok()).unwrap_or(2000),
+        r_det: get("--r-det").and_then(|v| v.parse().ok()).unwrap_or(0.5),
+        e_min: get("--e-min").and_then(|v| v.parse().ok()).unwrap_or(1e-8),
+        seed: get("--seed").and_then(|v| v.parse().ok()).unwrap_or(0x5EED_1234),
+        random_incidence: args.iter().any(|a| a == "--random-incidence"),
+    };
+    let t0 = std::time::Instant::now();
+    let r = rart_baker::rt::trace(&m, &ab, src, rcv, &opts);
+    let el = t0.elapsed().as_secs_f64();
+    println!("射线追踪：{} 条 × {} 次碰撞，平均自由程 {:.2} m，直达 {:.2} ms，用时 {:.2} s",
+             opts.rays, r.bounces, r.mean_free_path, r.t_direct * 1e3, el);
+    println!("{:>7}{:>10}{:>10}{:>10}{:>11}{:>9}{:>9}", "band", "T30 s", "T20 s", "EDT s", "C80 dB", "D50", "Ts ms");
+    let centers = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+    let mut rows = vec!["band,t30_s,t20_s,edt_s,c50_db,c80_db,d50,ts_ms".to_string()];
+    for b in 0..6 {
+        let p = rart_baker::rt::params_from_hist(&r, b);
+        println!("{:>7.0}{:>10.3}{:>10.3}{:>10.3}{:>11.2}{:>9.3}{:>9.1}",
+                 centers[b], p.t30_s, p.t20_s, p.edt_s, p.c80_db, p.d50, p.ts_ms);
+        rows.push(format!("{},{:.6},{:.6},{:.6},{:.4},{:.4},{:.6},{:.3}",
+                          centers[b], p.t30_s, p.t20_s, p.edt_s, p.c50_db, p.c80_db, p.d50, p.ts_ms));
+    }
+    if let Some(p) = get("--csv") {
+        if let Err(e) = std::fs::write(p, rows.join("\n") + "\n") { eprintln!("❌ 写 {p}: {e}"); return 1 }
+        println!("已写入 {p}");
+    }
+    println!("\n口径：时间原点 = 直达；逐带独立；C80/D50 直接用直方图的能量比（无需对齐、无需统计尾）。");
+    0
 }
 
 /// 极简 32-bit float WAV 写（多声道）。

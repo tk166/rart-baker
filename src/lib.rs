@@ -24,6 +24,7 @@
 pub mod echo;
 pub mod error;
 pub mod iso3382;
+pub mod rt;
 pub mod omni;
 pub mod wavread;
 pub mod legacy;
