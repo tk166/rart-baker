@@ -547,6 +547,10 @@ pub fn simulate_dir_diff_image(
                 let geo = rart_core::render::diffraction::WedgeGeom {
                     n: pth.wedge_n, s: pth.s, r: pth.r, phi_s: pth.phi_s, phi_r: pth.phi_r,
                     sin2_beta0: pth.sin2_beta0,
+                    // 生产默认：声学**硬**面（MDF / 混凝土 / 瓷砖）。
+                    // ⚠️ 不是"随便定的"：Kirchhoff 参照解对应 `−1`（软边界），
+                    // 两者差 0.4–2.3 dB 是**物理差异**，见 EVAL01 §34。
+                    reflection_sign: 1.0,
                 };
                 // 发射方向 = 源 → 衍射点（指向性按它取）
                 let g_emit = dir.gain(unit(sub(pth.point, src)), aim);
