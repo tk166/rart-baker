@@ -194,6 +194,9 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     }
     let order: u8 = get("--order").and_then(|v| v.parse().ok()).unwrap_or(1);
     let min_excess: Option<f64> = get("--diffraction").and_then(|v| v.parse().ok());
+    // `--diff-lit`：**关闭**“受照区⇒不算衍射”的门。有限板（RS2）在受照区也要算边绕射，见
+    // `omni::simulate_dir_diff_lit`。默认不开，避免影响已验证的房间/楔形结果。
+    let diff_lit = args.iter().any(|a| a == "--diff-lit");
     let diff_img: Option<u8> = get("--diff-image").and_then(|v| v.parse().ok());
     // `--diff-patch-self <min_excess>`：厚体（物件挡视线）用，逐棱可见性排除物件自身面
     let patch_self: Option<f64> = get("--diff-patch-self").and_then(|v| v.parse().ok());
@@ -211,6 +214,7 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         (Some(k), _) => rart_baker::omni::simulate_dir_diff_image(
             &m, &ab, src, rcv, fs, dur, &dir, aim, k, 0.001),
         _ => match min_excess {
+        Some(mx) if diff_lit => rart_baker::omni::simulate_dir_diff_lit(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
         Some(mx) => rart_baker::omni::simulate_dir_diff(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
         None => rart_baker::omni::simulate_dir_order(&m, &ab, src, rcv, fs, dur, &dir, aim, order, 0),
         },

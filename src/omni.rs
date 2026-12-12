@@ -167,6 +167,33 @@ pub fn simulate_dir_diff(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     min_excess_m: f64,
 ) -> OmniIr {
+    simulate_dir_diff_full(mesh, absorber, src, rcv, fs, duration_s, dir, aim, min_excess_m, true)
+}
+
+/// 同上，但可选 **关闭"受照区⇒不算衍射"的门控**（`require_shadow = false`）。
+///
+/// # 什么时候需要关（`[实测 RS2]`）
+///
+/// `require_shadow = true` 是房间/楔形场景的合理门（受照区的"衍射"没有意义）。
+/// 但**有限板**（BRAS RS2：1 m / 2 m 方板）的接收点在**受照区**时，镜面点可能落在板外
+/// 0.16 m——那里真正到达的是**板边绕射**，而 UTD 在影界边界附近恰好给出 ≈ 半自由场，
+/// 正是应该被检验的量。开着门控时这类配置会**静默返回 0 条**，看上去像"模型没错"。
+/// ⇒ 这一档必须**显式**开（默认不变），避免影响已验证的场景。
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_diff_lit(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    min_excess_m: f64,
+) -> OmniIr {
+    simulate_dir_diff_full(mesh, absorber, src, rcv, fs, duration_s, dir, aim, min_excess_m, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_dir_diff_full(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    min_excess_m: f64, require_shadow: bool,
+) -> OmniIr {
     let mut base = simulate_dir(mesh, absorber, src, rcv, fs, duration_s, dir, aim);
 
     // 用 core 的 UTD 实现算一阶衍射（不重写公式）
@@ -182,8 +209,8 @@ pub fn simulate_dir_diff(
         tail: None,
         late_transition: None,
     };
-    let n = rart_core::render::diffraction::append_diffraction_taps_with(
-        &mut cfg, &occ, &ed, src, rcv, 343.0, 64, min_excess_m);
+    let n = rart_core::render::diffraction::append_diffraction_taps_full(
+        &mut cfg, &occ, &ed, src, rcv, 343.0, 64, min_excess_m, &[], require_shadow);
     let n_samples = (duration_s * fs) as usize;
     for t in &cfg.early {
         // 衍射 tap 的增益已经是"相对自由场 × 几何扩散"的振幅口径
