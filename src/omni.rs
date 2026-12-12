@@ -546,6 +546,7 @@ pub fn simulate_dir_diff_image(
             for pth in &paths {
                 let geo = rart_core::render::diffraction::WedgeGeom {
                     n: pth.wedge_n, s: pth.s, r: pth.r, phi_s: pth.phi_s, phi_r: pth.phi_r,
+                    sin2_beta0: pth.sin2_beta0,
                 };
                 // 发射方向 = 源 → 衍射点（指向性按它取）
                 let g_emit = dir.gain(unit(sub(pth.point, src)), aim);
