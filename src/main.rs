@@ -134,6 +134,81 @@ fn cmd_compare(args: &[String]) -> i32 {
     0
 }
 
+/// 由 `--materials`（+ 可选 `--materials-angle`）建 `Absorber`。
+///
+/// `--materials-angle <csv>`：逐角度**实测** α 表（格式见 `rart_baker::load_angle_csv_public`）。
+/// 有表的材质会**跳过** `ζ` 反解那条路（`Absorber::alpha_banded` 先查表）。
+/// 表里出现但材质表里没有的名字会**报出来**（否则就是"以为加载了其实没生效"）。
+fn build_absorber(mats_obj: &rart_core::bundle::Materials, angle_csv: Option<&str>)
+    -> Result<rart_core::room::absorption::Absorber, String>
+{
+    let names: Vec<String> = mats_obj.materials.keys().cloned().collect();
+    let alpha: Vec<[f64; 6]> = names.iter().map(|n| {
+        let mm = &mats_obj.materials[n];
+        let mut r = [0.0; 6];
+        for b in 0..6 { r[b] = mm.absorption.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
+        r
+    }).collect();
+    let scatter: Vec<[f64; 6]> = names.iter().map(|n| {
+        let mm = &mats_obj.materials[n];
+        let mut r = [0.0; 6];
+        for b in 0..6 { r[b] = mm.scattering.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
+        r
+    }).collect();
+    let mut ab = rart_core::room::absorption::Absorber::new(names.clone(), alpha).with_scatter(scatter);
+    if let Some(p) = angle_csv {
+        let rows = rart_baker::load_angle_csv_public(std::path::Path::new(p))?;
+        let mut by_name: std::collections::BTreeMap<String, Vec<(f64, [f64; 6])>> = Default::default();
+        for (n, ang, a) in rows { by_name.entry(n).or_default().push((ang, a)) }
+        let mut ok: Vec<String> = Vec::new();
+        let mut miss: Vec<String> = Vec::new();
+        for (n, t) in by_name {
+            if ab.set_angle_table(&n, t) { ok.push(n) } else { miss.push(n) }
+        }
+        println!("逐角度实测 α 表：{}（{} 个材质生效）",
+                 std::path::Path::new(p).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
+                 ok.len());
+        for n in &ok {
+            if let Some(i) = ab.names.iter().position(|x| x == n) {
+                let t = ab.angle_alpha[i].as_ref().map(|v| v.iter().map(|(a, _)| *a).collect::<Vec<_>>()).unwrap_or_default();
+                println!("   {n}: 角度 {t:?}°（不走 ζ 反解）");
+            }
+        }
+        if !miss.is_empty() {
+            println!("   ⚠️ 材质表里没有这些名字，表被忽略: {}", miss.join(", "));
+        }
+    }
+    Ok(ab)
+}
+
+/// **材质名交叉校验**（`[2026-12-14 新增，血的教训]`）。
+///
+/// OBJ 里的材质名取 `rsplit("_Mat_")` 之后的部分（如 `Patch_1_Mat_rigid` ⇒ `rigid`）。
+/// 只要它和材质表里的键**不完全一致**，`Absorber::index_of` 就返回 `None`，
+/// 于是 `alpha_banded` 给 0 ⇒ **整个场景静默变成"零吸收刚性面"**，而判据照样能跑出数字。
+/// 实测就踩过：RS1 三个变体共用 `floor.obj`（材质名 `rigid`），而
+/// `mats_absorbing.csv` 的键写的是 `absorbing` ⇒ absorbing/diffuse 两组**其实按刚性地面算的**，
+/// 与实测的 8–11 dB 差全部来自这里，不是材质模型。
+///
+/// ⇒ 名字对不上就**必须喊**（不静默降级）。
+fn warn_missing_materials(mesh: &rart_core::geom::obj::MeshData, ab: &rart_core::room::absorption::Absorber) {
+    use std::collections::BTreeMap;
+    let mut cnt: BTreeMap<String, usize> = BTreeMap::new();
+    for name in &mesh.mats {
+        let base = name.rsplit("_Mat_").next().unwrap_or(name).trim().to_string();
+        *cnt.entry(base).or_insert(0) += 1;
+    }
+    let miss: Vec<(String, usize)> = cnt.into_iter()
+        .filter(|(n, _)| !ab.names.iter().any(|x| x == n)).collect();
+    if !miss.is_empty() {
+        println!("   ⚠️⚠️ 网格里有材质在材质表里**找不到**（会被当成 0 吸收 = 刚性面！）：");
+        for (n, c) in &miss {
+            println!("        {n}（{c} 个三角）");
+        }
+        println!("        材质表可用键：{}", ab.names.join(", "));
+    }
+}
+
 /// `rart-baker sim-rs <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z -o out.wav`
 ///
 /// 自由场/板阵列类场景（BRAS RS 系列）用：**直达 + 一阶镜像**，全向接收。
@@ -158,20 +233,10 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let mats_obj = match rart_baker::load_materials_csv_pub(std::path::Path::new(mats)) {
         Ok(x) => x, Err(e) => { eprintln!("❌ {e}"); return 1 }
     };
-    let names: Vec<String> = mats_obj.materials.keys().cloned().collect();
-    let alpha: Vec<[f64; 6]> = names.iter().map(|n| {
-        let mm = &mats_obj.materials[n];
-        let mut r = [0.0; 6];
-        for b in 0..6 { r[b] = mm.absorption.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
-        r
-    }).collect();
-    let scatter: Vec<[f64; 6]> = names.iter().map(|n| {
-        let mm = &mats_obj.materials[n];
-        let mut r = [0.0; 6];
-        for b in 0..6 { r[b] = mm.scattering.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
-        r
-    }).collect();
-    let ab = rart_core::room::absorption::Absorber::new(names, alpha).with_scatter(scatter);
+    let ab = match build_absorber(&mats_obj, get("--materials-angle")) {
+        Ok(a) => a, Err(e) => { eprintln!("❌ 读逐角度 α 表: {e}"); return 1 }
+    };
+    warn_missing_materials(&m, &ab);
 
     let dir = match get("--directivity") {
         Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string())
@@ -306,20 +371,10 @@ fn cmd_sim_rt(args: &[String]) -> i32 {
     let mats_obj = match rart_baker::load_materials_csv_pub(std::path::Path::new(mats)) {
         Ok(x) => x, Err(e) => { eprintln!("❌ {e}"); return 1 }
     };
-    let names: Vec<String> = mats_obj.materials.keys().cloned().collect();
-    let alpha: Vec<[f64; 6]> = names.iter().map(|n| {
-        let mm = &mats_obj.materials[n];
-        let mut r = [0.0; 6];
-        for b in 0..6 { r[b] = mm.absorption.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
-        r
-    }).collect();
-    let scatter: Vec<[f64; 6]> = names.iter().map(|n| {
-        let mm = &mats_obj.materials[n];
-        let mut r = [0.0; 6];
-        for b in 0..6 { r[b] = mm.scattering.get(b).copied().unwrap_or(0.0).clamp(0.0, 1.0) }
-        r
-    }).collect();
-    let ab = rart_core::room::absorption::Absorber::new(names, alpha).with_scatter(scatter);
+    let ab = match build_absorber(&mats_obj, get("--materials-angle")) {
+        Ok(a) => a, Err(e) => { eprintln!("❌ 读逐角度 α 表: {e}"); return 1 }
+    };
+    warn_missing_materials(&m, &ab);
 
     let opts = rart_baker::rt::RtOpts {
         rays: get("--rays").and_then(|v| v.parse().ok()).unwrap_or(200_000),
