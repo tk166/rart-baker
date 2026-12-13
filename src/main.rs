@@ -462,7 +462,7 @@ fn cmd_sim_rt(args: &[String]) -> i32 {
         (args.get(1), get("--materials"), get("--src"), get("--rcv")) else {
         eprintln!("用法: rart-baker sim-rt <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z");
         eprintln!("      [--rays 200000] [--dt 0.001] [--t-max 4] [--r-det 0.5] [--seed 1234]");
-        eprintln!("      [--random-incidence] [--csv out.csv]");
+        eprintln!("      [--random-incidence] [--csv out.csv] [--hist hist.csv]");
         return 2
     };
     let (Some(src), Some(rcv)) = (p3(src), p3(rcv)) else { eprintln!("❌ 坐标格式应是 x,y,z"); return 2 };
@@ -531,6 +531,24 @@ fn cmd_sim_rt(args: &[String]) -> i32 {
     if let Some(p) = get("--csv") {
         if let Err(e) = std::fs::write(p, rows.join("\n") + "\n") { eprintln!("❌ 写 {p}: {e}"); return 1 }
         println!("已写入 {p}");
+    }
+    // `--hist <csv>`：导出**已有的**逐带能量直方图（`RtResult.hist`）。
+    //
+    // `[用途]` 房间类场景看 T20/C80 就够，但"有开口的复杂几何"（如 BRAS RS6 的空心块）需要看
+    // **能量的时间分布**，才能判断某条到达是否存在。这不是新算法——`hist` 本来就是
+    // `trace()` 的输出，此前只被 `params_from_hist` 消费掉、没有落盘。
+    //
+    // 列：`t_ms, band0..band5`（**绝对时间** = `t_direct + k·dt`，与 RIR 的时间轴一致）
+    if let Some(p) = get("--hist") {
+        let mut out = String::from("t_ms,125,250,500,1000,2000,4000\n");
+        for (k, row) in r.hist.iter().enumerate() {
+            let t = (r.t_direct + k as f64 * opts.dt) * 1e3;
+            out.push_str(&format!("{:.3}", t));
+            for b in 0..6 { out.push_str(&format!(",{:.6e}", row[b])) }
+            out.push('\n');
+        }
+        if let Err(e) = std::fs::write(p, out) { eprintln!("❌ 写 {p}: {e}"); return 1 }
+        println!("已写入直方图 {p}（{} bin，dt={} ms）", r.hist.len(), opts.dt * 1e3);
     }
     println!("\n口径：时间原点 = 直达；逐带独立；C80/D50 直接用直方图的能量比（无需对齐、无需统计尾）。");
     0

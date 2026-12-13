@@ -288,6 +288,39 @@ fn simulate_dir_diff_full(
     OmniIr { fs, bands, n_early, direct_s: r0 / 343.0, n_diffr: n_diff, nodes: 0, truncated: false }
 }
 
+/// 二次衍射中"一段"的 UTD 系数：`(|D|, arg(D))`。
+/// 用 `WedgeGeom` 的角度约定：以棱为参考，算 ps/q 与 q/pr 在垂直棱平面内的极角。
+fn double_edge_d(e: &edges::Edge, a: [f64; 3], b: [f64; 3], c: [f64; 3], k: f64) -> (f64, f64) {
+    let q = b;                                   // 该段的衍射点
+    let mid = [0.5 * (e.a[0] + e.b[0]), 0.5 * (e.a[1] + e.b[1]), 0.5 * (e.a[2] + e.b[2])];
+    // 垂直棱平面内的参考方向 t1 = 棱中点 → 相邻三角质心（与绕序无关）
+    let _ = mid;
+    let dir = e.dir;
+    let proj = |v: [f64; 3]| -> [f64; 3] {
+        let d = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
+        [v[0] - d * dir[0], v[1] - d * dir[1], v[2] - d * dir[2]]
+    };
+    let t1 = {
+        let p = proj([1.0, 0.0, 0.0]);
+        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if n > 1e-9 { [p[0] / n, p[1] / n, p[2] / n] } else { proj(e.n1) }
+    };
+    let t2 = [dir[1] * t1[2] - dir[2] * t1[1], dir[2] * t1[0] - dir[0] * t1[2], dir[0] * t1[1] - dir[1] * t1[0]];
+    let ang = |v: [f64; 3]| -> f64 {
+        let p = proj(v);
+        let a = (p[0] * t2[0] + p[1] * t2[1] + p[2] * t2[2]).atan2(p[0] * t1[0] + p[1] * t1[1] + p[2] * t1[2]);
+        if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
+    };
+    let g = rart_core::render::diffraction::WedgeGeom {
+        n: e.wedge_n,
+        s: norm(sub(a, q)), r: norm(sub(c, q)),
+        phi_s: ang(sub(a, q)), phi_r: ang(sub(c, q)),
+        sin2_beta0: 1.0, reflection_sign: 1.0,
+    };
+    let (re, im) = g.diffracted_over_free(k);
+    ((re * re + im * im).sqrt(), im.atan2(re))
+}
+
 /// 把一个点对**所有平面组**做至多 `max_k` 次镜像，返回 `(镜像点, 经过的组序列)`。
 ///
 /// `[通用性]` 不假设"只有一个地面"：RS5 是 2 组（地面+薄屏），房间是 6~28 组，
@@ -802,7 +835,51 @@ pub fn simulate_dir_diff_general(
             eprintln!("   {:7.2} ms  amp(1kHz)={:.3e}  {}", t, amp, if *coh { "相干" } else { "散射" });
         }
     }
-    let n = (duration_s * fs) as usize;
+        // ── **二次衍射（棱→棱）**：穿开口（缝/门洞/走廊）需要绕两条棱。
+    //    `[EVAL12 §6]` 一阶衍射算不出 RS6 的 19.09–19.68 ms；"缝棱→缝棱"能。
+    //    `OMNI_DOUBLE=<max_pair_dist>` 控制（默认 0 = 关闭 ⇒ 与之前逐位一致）。
+    //
+    //    ⛔ **当前状态：未定标，禁止用于判据**（`EVAL12 §8`）。
+    //    几何已证实"缝棱→缝棱"能给出实测的 6.40–6.85 m（纯几何，无参数）；
+    //    但**幅度/相位定标没解决**：725 条路径加上去后，18.5 ms 的强峰从 −1.7 掉到 −10.8 dB
+    //    （相干抵消），19.0–19.5 ms 也没变强 ⇒ `amp = |D1|·|D2|/L` 这个归一化是错的。
+    //    正确做法：先建"两条平行半平面构成的缝"的**经典解 oracle**，定标双重 UTD 的
+    //    归一化常数与相位参考（就像此前用刀口 oracle 定标单棱那样）。在此之前不许启用。
+    let dpair: f64 = std::env::var("OMNI_DOUBLE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    if dpair > 0.0 {
+        let dbl = edges::diffraction_paths_double(&occ, &ed, src, rcv, min_excess, dpair, &[], &comp);
+        let mut nd = 0usize;
+        for (i, j, q1, q2, L) in dbl {
+            let g1 = rart_core::render::diffraction::WedgeGeom {
+                n: ed[i].wedge_n, s: norm(sub(q1, src)), r: norm(sub(q2, q1)),
+                phi_s: 0.0, phi_r: 0.0, sin2_beta0: 1.0, reflection_sign: 1.0,
+            };
+            let g2 = rart_core::render::diffraction::WedgeGeom {
+                n: ed[j].wedge_n, s: norm(sub(q1, q2)), r: norm(sub(rcv, q2)),
+                phi_s: 0.0, phi_r: 0.0, sin2_beta0: 1.0, reflection_sign: 1.0,
+            };
+            let _ = (&g1, &g2);
+            let g_emit = dir.gain(unit(sub(q1, src)), aim);
+            let mut amp = [0.0f64; N_BANDS];
+            let mut ph = [0.0f64; N_BANDS];
+            for b in 0..N_BANDS {
+                let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
+                // 幅度 = (|D1|·|D2|) / 总路径（几何扩散），相位 = arg(D1)+arg(D2)
+                let d1 = double_edge_d(&ed[i], src, q1, q2, k);
+                let d2 = double_edge_d(&ed[j], q1, q2, rcv, k);
+                amp[b] = (d1.0 * d2.0) / L.max(1e-6) * g_emit[b];
+                ph[b] = d1.1 + d2.1;
+            }
+            arrivals.push(Arrival { d: L / 343.0, amp, ph, coherent: true });
+            nd += 1;
+        }
+        n_diff += nd;
+        if std::env::var("OMNI_DEBUG").is_ok() {
+            eprintln!("[双衍射] {nd} 条（max_pair={dpair} m）");
+        }
+    }
+
+let n = (duration_s * fs) as usize;
     let mut bands = vec![vec![0.0f64; n]; N_BANDS];
     if std::env::var("OMNI_DEBUG").is_ok() {
         eprintln!("[arrivals] {} 条（coherent {} / incoherent {}）",
