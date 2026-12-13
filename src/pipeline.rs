@@ -338,20 +338,42 @@ fn load_materials_csv(path: &Path) -> Result<rart_core::bundle::Materials, Strin
         return Err("materials.csv 第一行必须以 Frequencies 开头".into());
     }
     let bands: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
+    // ── 可选列：`transmission_loss`（逐带 TL，dB）。
+    // ⛔ 缺省 = 该材质**永不产生透射路径**（保护房间类，见 EVAL10 §2）。
+    let mut tl_col: Option<Vec<usize>> = None;
+    if let Some(pos) = head.split(',').map(|s| s.trim()).position(|s| s == "transmission_loss") {
+        tl_col = Some(vec![pos]);
+    }
     let mut materials: std::collections::BTreeMap<String, rart_core::bundle::Material> = Default::default();
     let mut expect_s: std::collections::HashSet<String> = Default::default();
+    let mut expect_t: std::collections::HashSet<String> = Default::default();
     for line in lines {
-        let mut it = line.split(',');
-        let name = it.next().unwrap_or("").trim().to_string();
-        let c: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
+        let cols: Vec<&str> = line.split(',').collect();
+        let name = cols.first().map(|s| s.trim()).unwrap_or("").to_string();
+        // 系数 = 除首列与 TL 列之外的所有可解析数字
+        let skip: Vec<usize> = tl_col.clone().unwrap_or_default();
+        let c: Vec<f64> = cols.iter().enumerate().skip(1)
+            .filter(|(i, _)| !skip.contains(i))
+            .filter_map(|(_, s)| s.trim().parse().ok()).collect();
         let full = if c.len() == 1 { vec![c[0]; bands.len()] }
                    else if c.len() == bands.len() { c }
                    else { return Err(format!("材质 {name} 系数个数 {} 不等于 1 或 {}", c.len(), bands.len())) };
         if !materials.contains_key(&name) {
             expect_s.insert(name.clone());
-            materials.insert(name, rart_core::bundle::Material { absorption: full, scattering: vec![] });
+            expect_t.insert(name.clone());
+            materials.insert(name, rart_core::bundle::Material {
+                absorption: full, scattering: vec![], transmission_loss: vec![] });
         } else if expect_s.remove(&name) {
             if let Some(m) = materials.get_mut(&name) { m.scattering = full }
+        } else if expect_t.remove(&name) {
+            // 第三行（可选）：透射损失 TL。**与前两行同列布局**（name + 各频带），
+            // `transmission_loss` 那一列只作"本表含 TL"的开关（标在表头，数据行留空）。
+            let tl: Vec<f64> = cols.iter().enumerate().skip(1)
+                .filter(|(i, _)| !skip.contains(i))
+                .filter_map(|(_, s)| s.trim().parse().ok()).collect();
+            if let Some(m) = materials.get_mut(&name) {
+                m.transmission_loss = if tl.len() == 1 { vec![tl[0]; bands.len()] } else { tl };
+            }
         } else { return Err(format!("材质 {name} 出现超过两次")) }
     }
     Ok(rart_core::bundle::Materials { band_centers_hz: bands, materials })

@@ -448,7 +448,7 @@ fn load_raves_materials(path: &Path) -> rart_core::Result<rart_core::bundle::Mat
         };
         if !materials.contains_key(&name) {
             expecting_scatter.insert(name.clone());
-            materials.insert(name, rart_core::bundle::Material { absorption: full, scattering: vec![] });
+            materials.insert(name, rart_core::bundle::Material { absorption: full, scattering: vec![], transmission_loss: vec![] });
         } else if expecting_scatter.remove(&name) {
             if let Some(m) = materials.get_mut(&name) { m.scattering = full; }
         } else {

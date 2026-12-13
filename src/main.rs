@@ -181,6 +181,20 @@ fn build_absorber(mats_obj: &rart_core::bundle::Materials, angle_csv: Option<&st
     Ok(ab)
 }
 
+/// 从材质表取**逐带 TL 表**（只含有 `transmission_loss` 的材质）。
+///
+/// ⛔ `[EVAL10 §2]` 空表 ⇒ 不产生任何透射路径 ⇒ 与今天逐位相同（这是"零影响"的保证）。
+fn build_tl_table(mats_obj: &rart_core::bundle::Materials)
+    -> std::collections::BTreeMap<String, Vec<f64>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (n, m) in mats_obj.materials.iter() {
+        if !m.transmission_loss.is_empty() {
+            out.insert(n.clone(), m.transmission_loss.clone());
+        }
+    }
+    out
+}
+
 /// **材质名交叉校验**（`[2026-12-14 新增，血的教训]`）。
 ///
 /// OBJ 里的材质名取 `rsplit("_Mat_")` 之后的部分（如 `Patch_1_Mat_rigid` ⇒ `rigid`）。
@@ -242,6 +256,11 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         Ok(a) => a, Err(e) => { eprintln!("❌ 读逐角度 α 表: {e}"); return 1 }
     };
     warn_missing_materials(&m, &ab);
+    let tl_tab = build_tl_table(&mats_obj);
+    if !tl_tab.is_empty() {
+        println!("透射：{} 个材质声明了 transmission_loss（{}）",
+                 tl_tab.len(), tl_tab.keys().cloned().collect::<Vec<_>>().join(", "));
+    }
 
     let dir = match get("--directivity") {
         Some(p) => match std::fs::read_to_string(p).map_err(|e| e.to_string())
@@ -390,6 +409,16 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         println!("统计晚场：从 {:.0} ms 起，T60 = {}", st * 1e3,
                  t60.iter().map(|v| format!("{:.2}", v)).collect::<Vec<_>>().join(" / "));
         println!("  （125…4000 Hz；电平按扩散功率平衡 16πr²/A_b，不含空气吸收）");
+    }
+    // ── 透射：把"被板挡住的直达"补成"穿板到达"（只在材质表声明了 TL 时才可能非空）
+    if !tl_tab.is_empty() {
+        let (tx, n_tx) = rart_baker::omni::simulate_transmission(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim);
+        if n_tx > 0 {
+            for (b, ch) in tx.bands.iter().enumerate() {
+                for (i, v) in ch.iter().enumerate() { ir.bands[b][i] += v }
+            }
+            println!("透射到达：{n_tx} 条（按连通体去重，TL 逐带施加）");
+        }
     }
     // 逐带 IR 直接写进 WAV（比较时按带独立算参）
     let mut chans: Vec<Vec<f32>> = Vec::new();

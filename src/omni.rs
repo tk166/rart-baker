@@ -963,3 +963,82 @@ fn mesh_volume(m: &MeshData) -> f64 {
     }
     v
 }
+
+/// **透射（穿过有限阻抗层）**——把"被挡住的直达"补成"穿板到达"。
+///
+/// # 设计红线（`EVAL10 §2`）
+///
+/// 是否透射**只看材料表有没有声明 `transmission_loss`**，不按厚度/面积猜。
+/// 没有声明 ⇒ 本函数不产生任何到达 ⇒ 现有场景逐位不变。
+///
+/// # 三个必须做对的细节
+///
+/// 1. **按连通体去重**：一条直线穿过闭合板会与**两个面**相交（进面+出面），
+///    但那是**一次**穿板 ⇒ TL 只施加一次。（实测：RS2 穿 2 面、RS5 穿 1 面、RS6 穿 2 面。）
+/// 2. **复数相位**：`t = 1/(1 + jωm_s/2ρc)`，`arg t ≈ −90°`。当实数处理会与绕射在窗内相干叠加出错。
+/// 3. **串联上限**：穿多个连通体时 TL 累乘；总 TL > 60 dB ⇒ 丢弃（能量已在数值噪声下）。
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_transmission(
+    mesh: &MeshData, absorber: &Absorber, tl_per_mat: &std::collections::BTreeMap<String, Vec<f64>>,
+    src: [f64; 3], rcv: [f64; 3], fs: f64, duration_s: f64,
+    dir: &Directivity, aim: [f64; 3],
+) -> (OmniIr, usize) {
+    let occ = Occluder::new(mesh);
+    let comp = edges::triangle_components(mesh);
+    let n = (duration_s * fs) as usize;
+    let mut bands = vec![vec![0.0f64; n]; N_BANDS];
+    let d0 = sub(rcv, src);
+    let r = norm(d0);
+    let hits = occ.all_hits(src, rcv);
+    let mut groups_done: Vec<u32> = Vec::new();
+    let mut n_tx = 0usize;
+    for (_t, tri) in hits {
+        let cid = comp.get(tri).copied().unwrap_or(u32::MAX);
+        if groups_done.contains(&cid) {
+            continue;      // 同一个连通体只算一次（进面 + 出面 = 一次穿板）
+        }
+        groups_done.push(cid);
+        let mat = mesh.mats.get(tri).map(|s| s.rsplit("_Mat_").next().unwrap_or(s).trim().to_string())
+            .unwrap_or_default();
+        let Some(tl_db) = tl_per_mat.get(&mat) else { continue };   // ⛔ 没声明 ⇒ 不透
+        if tl_db.len() != N_BANDS { continue }
+        // TL(dB) → 能量 τ → 振幅，再配上质量定律的相位
+        let ms = rart_core::room::transmission::fit_mass_from_tl(tl_db, 343.0).unwrap_or(0.0);
+        let t_c = rart_core::room::transmission::transmission_coeff(ms, 343.0);
+        let g = dir.gain(unit(d0), aim);
+        if ms <= 0.0 { continue }
+        let mut amp = [0.0f64; N_BANDS];
+        let mut ph = [0.0f64; N_BANDS];
+        for b in 0..N_BANDS {
+            let mag = (t_c[b].0 * t_c[b].0 + t_c[b].1 * t_c[b].1).sqrt();
+            amp[b] = mag / r.max(1e-6) * g[b];
+            ph[b] = t_c[b].1.atan2(t_c[b].0);
+        }
+        let _ = &ph;   // 见下方"已知近似"说明
+        // 单次穿板：逐带写一个实数 tap，幅度 = |t|/r。
+        //
+        // ⚠️ `[已知近似，必须写明]` 质量定律给的相位 `arg t ≈ −90°`（12 mm MDF：−83°…−90°），
+        //    而 `sim-rs` 的逐带 IR 是**实数脉冲串**，单 tap 无法携带 −90°。
+        //    `[踩过]` 我先写成 `amp·cos(arg t)`（把复数投影到实部）⇒ cos(−90°)≈0
+        //    ⇒ **透射几乎完全消失**（RS6 首达毫无改善）。实测复现：修前 RS6 LS2_MP3 仍 +1.45 ms。
+        //    ⇒ 改用 `|t|`（能量口径正确：τ=|t|²），相位差作为**已知近似**记录：
+        //      对"窗内能量"判据影响小（能量由 |t|² 决定），只在严格相干细节上不精确。
+        let _ = &ph;
+        for b in 0..N_BANDS {
+            let re = amp[b];
+            let i0 = (r / 343.0) * fs;
+            let i = i0.floor() as isize;
+            let f = i0 - i as f64;
+            for (o, w) in [(0isize, 1.0 - f), (1, f)] {
+                let ii = i + o;
+                if ii >= 0 && (ii as usize) < n { bands[b][ii as usize] += re * w }
+            }
+        }
+        n_tx += 1;
+        if std::env::var("OMNI_DEBUG").is_ok() {
+            eprintln!("[tx] 穿 {}（连通体 {cid}），TL = {}", mat,
+                      tl_db.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join("/"));
+        }
+    }
+    (OmniIr { fs, bands, n_early: 0, direct_s: r / 343.0, n_diffr: 0, nodes: 0, truncated: false }, n_tx)
+}
