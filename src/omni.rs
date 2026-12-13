@@ -290,20 +290,23 @@ fn simulate_dir_diff_full(
 
 /// 二次衍射中"一段"的 UTD 系数：`(|D|, arg(D))`。
 /// 用 `WedgeGeom` 的角度约定：以棱为参考，算 ps/q 与 q/pr 在垂直棱平面内的极角。
-fn double_edge_d(e: &edges::Edge, a: [f64; 3], b: [f64; 3], c: [f64; 3], k: f64) -> (f64, f64) {
-    let q = b;                                   // 该段的衍射点
-    let mid = [0.5 * (e.a[0] + e.b[0]), 0.5 * (e.a[1] + e.b[1]), 0.5 * (e.a[2] + e.b[2])];
-    // 垂直棱平面内的参考方向 t1 = 棱中点 → 相邻三角质心（与绕序无关）
-    let _ = mid;
+fn double_edge_d(e: &edges::Edge, a: [f64; 3], q: [f64; 3], c: [f64; 3], k: f64, s_eff: f64) -> (f64, f64) {
+    // ⚠️ `[2026-12-14 重写，见 EVAL13 §3]`
+    // 旧版：`s = |a−q|, r = |c−q|` 直接用，然后 `amp = |u_d1|·|u_d2|/L`。
+    // 现版：**裸系数 D**（不含几何扩散），且棱 2 的等效源距取 `s_eff = s₁+s₂`
+    //       （棱 2 看到的是棱 1 的球面波）；振幅与 spread 由调用方按
+    //       `spread = 1/√(s₁s₂s₃(s₁+s₂+s₃))` 组合 —— 与 `diffractroom` 的 `d2` 分支逐项一致。
+    let qq: [f64; 3] = [q[0], q[1], q[2]];
     let dir = e.dir;
     let proj = |v: [f64; 3]| -> [f64; 3] {
         let d = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
         [v[0] - d * dir[0], v[1] - d * dir[1], v[2] - d * dir[2]]
     };
     let t1 = {
-        let p = proj([1.0, 0.0, 0.0]);
+        let mut p = proj([1.0, 0.0, 0.0]);
         let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-        if n > 1e-9 { [p[0] / n, p[1] / n, p[2] / n] } else { proj(e.n1) }
+        if n < 1e-9 { p = proj(e.n1) } else { p = [p[0] / n, p[1] / n, p[2] / n] }
+        p
     };
     let t2 = [dir[1] * t1[2] - dir[2] * t1[1], dir[2] * t1[0] - dir[0] * t1[2], dir[0] * t1[1] - dir[1] * t1[0]];
     let ang = |v: [f64; 3]| -> f64 {
@@ -313,12 +316,12 @@ fn double_edge_d(e: &edges::Edge, a: [f64; 3], b: [f64; 3], c: [f64; 3], k: f64)
     };
     let g = rart_core::render::diffraction::WedgeGeom {
         n: e.wedge_n,
-        s: norm(sub(a, q)), r: norm(sub(c, q)),
-        phi_s: ang(sub(a, q)), phi_r: ang(sub(c, q)),
+        s: s_eff, r: norm(sub(c, qq)),
+        phi_s: ang(sub(a, qq)), phi_r: ang(sub(c, qq)),
         sin2_beta0: 1.0, reflection_sign: 1.0,
     };
-    let (re, im) = g.diffracted_over_free(k);
-    ((re * re + im * im).sqrt(), im.atan2(re))
+    // 裸系数（无量纲，不含 1/√L 的几何扩散）
+    g.bare(k)
 }
 
 /// 把一个点对**所有平面组**做至多 `max_k` 次镜像，返回 `(镜像点, 经过的组序列)`。
@@ -865,10 +868,19 @@ pub fn simulate_dir_diff_general(
             for b in 0..N_BANDS {
                 let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
                 // 幅度 = (|D1|·|D2|) / 总路径（几何扩散），相位 = arg(D1)+arg(D2)
-                let d1 = double_edge_d(&ed[i], src, q1, q2, k);
-                let d2 = double_edge_d(&ed[j], q1, q2, rcv, k);
-                amp[b] = (d1.0 * d2.0) / L.max(1e-6) * g_emit[b];
-                ph[b] = d1.1 + d2.1;
+                // s₁ = |src−q1|, s₂ = |q1−q2|, s₃ = |q2−rcv|
+                let s1 = norm(sub(q1, src));
+                let s2 = norm(sub(q2, q1));
+                let s3 = norm(sub(rcv, q2));
+                // spread 与 L₂ 的等效源距（棱 2 看到棱 1 的球面波）
+                let spread = 1.0 / (s1 * s2 * s3 * (s1 + s2 + s3)).sqrt();
+                let d1 = double_edge_d(&ed[i], src, q1, q2, k, s2);
+                let d2 = double_edge_d(&ed[j], q1, q2, rcv, k, s1 + s2);
+                let re = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.cos() - d1.1.sin() * d2.1.sin()));
+                let im = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.sin() + d1.1.sin() * d2.1.cos()));
+                let _ = L;
+                amp[b] = (re * re + im * im).sqrt() * g_emit[b];
+                ph[b] = im.atan2(re);
             }
             arrivals.push(Arrival { d: L / 343.0, amp, ph, coherent: true });
             nd += 1;
