@@ -863,7 +863,54 @@ pub fn simulate_dir_diff_general(
     //    正确做法：先建"两条平行半平面构成的缝"的**经典解 oracle**，定标双重 UTD 的
     //    归一化常数与相位参考（就像此前用刀口 oracle 定标单棱那样）。在此之前不许启用。
     let dpair: f64 = std::env::var("OMNI_DOUBLE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    if dpair > 0.0 {
+    // ── `OMNI_DOUBLE_MODE=btm`：用**二重积分**（uniform）代替级联式（`EVAL15 §11`）
+    //
+    // ⚠️ `[2026-12-14 状态]` 管线已通，但**判据未过**（C4 未达标，见 `EVAL15 §11`）：
+    //    * 级联式在贴面方向恒 0（结构性失效）；
+    //    * 二重积分与 FDTD 在交错双墙上仍差 18 dB，且该对被我自己的几何门禁判为"不成立"
+    //      （第二条棱落在第一楔的材料扇区）⇒ 说明适用范围比原设想窄。
+    // 因此**默认关闭**，只用于继续排查。开启：
+    //   OMNI_DOUBLE=<max_pair_dist> OMNI_DOUBLE_MODE=btm
+    let btm_mode = std::env::var("OMNI_DOUBLE_MODE").ok().as_deref() == Some("btm");
+    if dpair > 0.0 && btm_mode {
+        let pairs = rart_core::geom::parallel2d::parallel_pairs(mesh, &ed, src, rcv, 1e-3);
+        let mut nd = 0usize;
+        let mut n_invalid = 0usize;
+        for p in &pairs {
+            if !p.valid { n_invalid += 1; continue }
+            if p.d0 > dpair { continue }
+            let g = rart_core::render::double_diffraction::DoubleGeom::from_pair(p);
+            // 网格步长：`[实测]` 薄屏要求 dz ≲ d0（EVAL15 §10.3）⇒ 取二者更细
+            let dz = rart_core::render::double_diffraction::grid_step(CENTERS[N_BANDS - 1])
+                .min(p.d0.max(1e-4) / 4.0);
+            let mid1_emit = [0.5 * (ed[p.e1].a[0] + ed[p.e1].b[0]),
+                             0.5 * (ed[p.e1].a[1] + ed[p.e1].b[1]),
+                             0.5 * (ed[p.e1].a[2] + ed[p.e1].b[2])];
+            let g_emit = dir.gain(unit(sub(mid1_emit, src)), aim);
+            let mut amp = [0.0f64; N_BANDS];
+            let mut ph = [0.0f64; N_BANDS];
+            // 总路径（用于给 Arrival 一个时刻）：两条棱的中点各取一次近似
+            for b in 0..N_BANDS {
+                let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
+                let (re, im) = g.integrate_segment(k, p.z1, p.z2, dz);
+                amp[b] = (re * re + im * im).sqrt() * g_emit[b];
+                ph[b] = im.atan2(re);
+            }
+            // 时刻取"源→棱1中点→棱2中点→收"的折线长度（与实际积分峰差在 ms 内）
+            let m1 = mid1_emit;
+            let m2 = [0.5 * (ed[p.e2].a[0] + ed[p.e2].b[0]),
+                      0.5 * (ed[p.e2].a[1] + ed[p.e2].b[1]),
+                      0.5 * (ed[p.e2].a[2] + ed[p.e2].b[2])];
+            let len = norm(sub(m1, src)) + norm(sub(m2, m1)) + norm(sub(rcv, m2));
+            arrivals.push(Arrival { d: len / 343.0, amp, ph, coherent: true });
+            nd += 1;
+        }
+        n_diff += nd;
+        if std::env::var("OMNI_DEBUG").is_ok() {
+            eprintln!("[双衍射·二重积分] {nd} 条（几何不成立 {} 条被跳过；max_pair={dpair} m）",
+                      n_invalid);
+        }
+    } else if dpair > 0.0 {
         let dbl = edges::diffraction_paths_double(&occ, &ed, src, rcv, min_excess, dpair, &[], &comp);
         let mut nd = 0usize;
         for (i, j, q1, q2, L) in dbl {
