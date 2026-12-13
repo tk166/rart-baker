@@ -201,24 +201,18 @@ pub fn simulate_dir_diff(
 ) -> OmniIr {
     simulate_dir_diff_full(mesh, absorber, src, rcv, fs, duration_s, dir, aim, min_excess_m, true)
 }
+// ⚠️ `[删除 2026-12-14，AUDIT A2]` 这里曾有一个 `simulate_dir_diff_lit`（394 行）。
+//
+// 它 2026-12-14 之后**零调用**（只在注释里被提到），而 `doc/EVAL09` 却写明
+// "`simulate_dir_diff_general` 是**唯一入口**" —— 文档与代码矛盾。
+//
+// 后果已经在真实工作中出现过：本轮加进度埋点时只加进了 `general`，`_lit` 那份自然没有；
+// 若将来在 `general` 里修物理 bug，`_lit` 会静默地保持错误。
+//
+// `--diff-lit`（"受照区也算衍射"）的行为**已被 `general` 完整覆盖**：
+// 它把 `lit_ok` 作为参数传下去（`simulate_dir_diff_general(..., lit_ok=true)`）。
+// ⇒ 现在"受照区衍射"只有**一条**实现路径。
 
-/// 同上，但可选 **关闭"受照区⇒不算衍射"的门控**（`require_shadow = false`）。
-///
-/// # 什么时候需要关（`[实测 RS2]`）
-///
-/// `require_shadow = true` 是房间/楔形场景的合理门（受照区的"衍射"没有意义）。
-/// 但**有限板**（BRAS RS2：1 m / 2 m 方板）的接收点在**受照区**时，镜面点可能落在板外
-/// 0.16 m——那里真正到达的是**板边绕射**，而 UTD 在影界边界附近恰好给出 ≈ 半自由场，
-/// 正是应该被检验的量。开着门控时这类配置会**静默返回 0 条**，看上去像"模型没错"。
-/// ⇒ 这一档必须**显式**开（默认不变），避免影响已验证的场景。
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_dir_diff_lit(
-    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
-    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
-    min_excess_m: f64,
-) -> OmniIr {
-    simulate_dir_diff_full(mesh, absorber, src, rcv, fs, duration_s, dir, aim, min_excess_m, false)
-}
 
 #[allow(clippy::too_many_arguments)]
 fn simulate_dir_diff_full(
@@ -558,7 +552,7 @@ pub fn synth_coherent(
             .map(|a| (a.d, a.amp[b], a.ph[b]))
             .filter(|(_, a, _)| *a > 0.0)
             .collect();
-        v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        v.sort_by(|x, y| x.0.total_cmp(&y.0));
         let w = 2.0 * std::f64::consts::PI * CENTERS[b];
         let mut k = 0usize;
         while k < v.len() {
@@ -847,7 +841,7 @@ pub fn simulate_dir_diff_general(
             arrivals.iter().filter(|a| a.coherent).count(),
             arrivals.iter().filter(|a| !a.coherent).count());
         let mut v: Vec<_> = arrivals.iter().map(|a| (a.d * 1e3, a.amp[3], a.coherent)).collect();
-        v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        v.sort_by(|x, y| x.0.total_cmp(&y.0));
         for (t, amp, coh) in v.iter().take(14) {
             eprintln!("   {:7.2} ms  amp(1kHz)={:.3e}  {}", t, amp, if *coh { "相干" } else { "散射" });
         }
@@ -966,7 +960,7 @@ let n = (duration_s * fs) as usize;
             arrivals.iter().filter(|a| a.coherent).count(),
             arrivals.iter().filter(|a| !a.coherent).count());
         let mut v: Vec<_> = arrivals.iter().map(|a| (a.d * 1e3, a.amp[3], a.coherent)).collect();
-        v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+        v.sort_by(|x, y| x.0.total_cmp(&y.0));
         for (t, amp, coh) in v.iter().take(14) {
             eprintln!("   {:7.2} ms  amp(1kHz)={:.3e}  {}", t, amp, if *coh { "相干" } else { "散射" });
         }
@@ -1264,7 +1258,7 @@ mod chain_occlusion_tests {
     fn top_group(m: &MeshData) -> (Vec<rart_core::geom::early::PlaneGroup>, u32) {
         let gs = plane_groups(m, 0.5, 1e-3);
         let (i, _) = gs.iter().enumerate()
-            .max_by(|a, b| a.1.area.partial_cmp(&b.1.area).unwrap()).unwrap();
+            .max_by(|a, b| a.1.area.total_cmp(&b.1.area)).unwrap();
         // 顶面：法向 +z 且 offset ≈ 0.5
         let i2 = gs.iter().position(|g| g.normal[2] > 0.9 && (g.offset - 0.5).abs() < 1e-6)
             .unwrap_or(i);

@@ -30,6 +30,7 @@ pub mod plate_ka;
 pub mod wavread;
 pub mod legacy;
 pub mod pipeline;
+pub mod provenance;
 pub mod preflight;
 pub mod report;
 

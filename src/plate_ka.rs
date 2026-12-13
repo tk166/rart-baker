@@ -347,7 +347,7 @@ mod tests {
         let o = EarlyOpts { c: 343.0, tau_max: 0.1, tol: 1e-3 };
         let tap = first_order(&m, &gs, [2.0, 0.3, 1.0], [-1.0, -0.2, 0.6], &o);
         let sph = specular_point(&gs[0], [2.0, 0.3, 1.0], [-1.0, -0.2, 0.6]).expect("应有镜面点");
-        let t = tap.iter().min_by(|a, b| a.delay.partial_cmp(&b.delay).unwrap()).unwrap();
+        let t = tap.iter().min_by(|a, b| a.delay.total_cmp(&b.delay)).unwrap();
         let d = ((t.point[0] - sph[0]).powi(2) + (t.point[1] - sph[1]).powi(2) + (t.point[2] - sph[2]).powi(2)).sqrt();
         println!("镜面点一致性：|KA 点 − first_order 点| = {d:.3e}");
         assert!(d < 1e-6);

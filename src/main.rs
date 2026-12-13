@@ -6,7 +6,16 @@
 use std::path::Path;
 use rart_baker::iso3382::{BandParams, BandStat, BANDS_THIRD};
 
+/// 本次运行的 provenance（`AUDIT_20261214 A1`）。在 `main` 入口挂**一次**，
+/// 各子命令产出时写 sidecar —— 这样"新加一个子命令就忘记记录"不会发生
+/// （`_lit` 那 394 行死代码就是"同一逻辑散落多处"教过的教训）。
+fn run_meta() -> &'static rart_baker::provenance::RunMeta {
+    static META: std::sync::OnceLock<rart_baker::provenance::RunMeta> = std::sync::OnceLock::new();
+    META.get_or_init(rart_baker::provenance::RunMeta::capture)
+}
+
 fn main() {
+    let _ = run_meta();          // 尽早冻结环境快照
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("gate") => cmd_gate(&args),
@@ -297,6 +306,14 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         println!("厚体衍射（patch 自排除，min_excess={mx} m）：{} 条 tap，直达 {:.2} ms",
                  ir.n_diffr, ir.direct_s * 1e3);
         let out_a = rart_spatial_wav(&chans, fs);
+        let meta = run_meta().write_sidecar(Path::new(out), &[
+            ("command", "sim-rs(--diff-patch-self)".into()),
+            ("fs", format!("{fs}")),
+            ("duration_s", format!("{dur}")),
+            ("n_diffr_taps", format!("{}", ir.n_diffr)),
+            ("direct_ms", format!("{:.4}", ir.direct_s * 1e3)),
+        ]);
+        if let Some(m) = meta { println!("已写 provenance {m}") }
         return match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
     }
     // `--plate-ka <margin_m>`：**镜面点落在板外**但离板 ≤margin 时，用 Kirchhoff 面元积分
@@ -417,8 +434,10 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         println!("  （125…4000 Hz；电平按扩散功率平衡 16πr²/A_b，不含空气吸收）");
     }
     // ── 透射：把"被板挡住的直达"补成"穿板到达"（只在材质表声明了 TL 时才可能非空）
+    let mut n_tx = 0usize;
     if !tl_tab.is_empty() {
-        let (tx, n_tx) = rart_baker::omni::simulate_transmission(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim);
+        let (tx, n_tx_) = rart_baker::omni::simulate_transmission(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim);
+        n_tx = n_tx_;
         if n_tx > 0 {
             for (b, ch) in tx.bands.iter().enumerate() {
                 for (i, v) in ch.iter().enumerate() { ir.bands[b][i] += v }
@@ -430,6 +449,18 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let mut chans: Vec<Vec<f32>> = Vec::new();
     for b in &ir.bands { chans.push(b.iter().map(|v| *v as f32).collect()) }
     let out_a = rart_spatial_wav(&chans, fs);
+    // 参数 provenance（`AUDIT_20261214 A1`）：写 `<out>.meta.json`。
+    // ⚠️ 必须在**物理结果已经确定之后**写，这样 `result` 里的 tap 数才是这一份的。
+    let meta = run_meta().write_sidecar(Path::new(out), &[
+        ("command", "sim-rs".into()),
+        ("fs", format!("{fs}")),
+        ("duration_s", format!("{dur}")),
+        ("n_diffr_taps", format!("{}", ir.n_diffr)),
+        ("n_early", format!("{}", ir.n_early)),
+        ("n_transmission", format!("{n_tx}")),
+        ("direct_ms", format!("{:.4}", ir.direct_s * 1e3)),
+    ]);
+    if let Some(m) = meta { println!("已写 provenance {m}") }
     match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}（6 声道 = 6 个倍频程）"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
 }
 

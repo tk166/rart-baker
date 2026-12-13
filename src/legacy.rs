@@ -643,8 +643,8 @@ fn cmd_solve(args: &[String]) -> rart_core::Result<()> {
 
         let mut av: Vec<f64> = a.right.iter().map(|(l, _)| l.re).filter(|v| *v > 0.0).collect();
         let mut dv: Vec<f64> = d.right.iter().map(|(l, _)| l.re).filter(|v| *v > 0.0).collect();
-        av.sort_by(|x, y| y.partial_cmp(x).unwrap());
-        dv.sort_by(|x, y| y.partial_cmp(x).unwrap());
+        av.sort_by(|x, y| y.total_cmp(&x));
+        dv.sort_by(|x, y| y.total_cmp(&x));
 
         println!();
         println!("  {:>4} {:>14} {:>14} {:>10} {:>10}", "#", "ARPACK λ", "LAPACK λ", "|Δ|", "T60 (s)");
@@ -744,7 +744,7 @@ fn cmd_modart(args: &[String]) -> rart_core::Result<()> {
         let mut t60: Vec<f64> = (0..set.right.len())
             .map(|i| rart_core::modart::ssm::eig_to_t60(set.right[i].0.re, fs))
             .collect();
-        t60.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        t60.sort_by(|a, b| b.total_cmp(&a));
         println!("  → {} 个极点，{:?}", t60.len(), t0.elapsed());
 
         if let Some(refs) = ref_by_band.get(&band) {
@@ -801,7 +801,7 @@ fn read_modart_t60(p: &Path) -> rart_core::Result<std::collections::BTreeMap<usi
         out.entry(band).or_default().push(t60);
     }
     for v in out.values_mut() {
-        v.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        v.sort_by(|a, b| b.total_cmp(&a));
     }
     Ok(out)
 }
@@ -1357,7 +1357,7 @@ fn cmd_integrate(args: &[String]) -> rart_core::Result<()> {
             let cl: Vec<f32> = cpu.path_lengths.iter().cloned().filter(|&x| x > 0.0).collect();
             let gl: Vec<f32> = gpu.path_lengths.iter().cloned().filter(|&x| x > 0.0).collect();
             let med = |v: &[f32]| { let mut x = v.to_vec();
-                x.sort_by(|a,b| a.partial_cmp(b).unwrap()); x[x.len()/2] };
+                x.sort_by(|a,b| a.total_cmp(&b)); x[x.len()/2] };
             let rel = if cl.is_empty() || gl.is_empty() { f32::NAN }
                       else { let (mc, mg) = (med(&cl), med(&gl));
                              (mg - mc).abs() / mc };
