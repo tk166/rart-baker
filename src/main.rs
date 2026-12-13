@@ -304,6 +304,12 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let plate_ka: Option<f64> = get("--plate-ka").and_then(|v| v.parse().ok());
     // `--ka-inside`：镜面点**落在有限板内**时也走面积分（覆盖 Fresnel 区截断，`R8`/`W13`）
     let ka_inside = args.iter().any(|a| a == "--ka-inside");
+    // ⚠️ `[审计 2026-12-14]` 这条路径**未验证**（`EVAL08 §1.4`：覆盖 Fresnel 区截断，判据未过）。
+    // 此前它可以从 CLI 直接打开而**不打任何警告**，产出的结果里也看不出用过它 ⇒ 现在显式提示。
+    if ka_inside {
+        eprintln!("⚠️ --ka-inside：该路径**未验证**（判据未过，见 EVAL08 §1.4）。\
+                   结果不得用于对外结论；输出里不会记录本开关。");
+    }
     // ── 衍射：**一条路**（`EVAL09`）
     //   `k` = 允许的反射跳数（源侧/接收侧各自独立），`lit_ok` = 关掉"受照区不算衍射"的门。
     //   `--diffraction m [--diff-refl k] [--diff-lit]` 与 `--diff-image k` 走同一个实现；
