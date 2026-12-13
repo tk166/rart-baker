@@ -290,37 +290,20 @@ fn simulate_dir_diff_full(
 
 /// 二次衍射中"一段"的 UTD 系数：`(|D|, arg(D))`。
 /// 用 `WedgeGeom` 的角度约定：以棱为参考，算 ps/q 与 q/pr 在垂直棱平面内的极角。
-fn double_edge_d(e: &edges::Edge, a: [f64; 3], q: [f64; 3], c: [f64; 3], k: f64, s_eff: f64) -> (f64, f64) {
-    // ⚠️ `[2026-12-14 重写，见 EVAL13 §3]`
-    // 旧版：`s = |a−q|, r = |c−q|` 直接用，然后 `amp = |u_d1|·|u_d2|/L`。
-    // 现版：**裸系数 D**（不含几何扩散），且棱 2 的等效源距取 `s_eff = s₁+s₂`
-    //       （棱 2 看到的是棱 1 的球面波）；振幅与 spread 由调用方按
-    //       `spread = 1/√(s₁s₂s₃(s₁+s₂+s₃))` 组合 —— 与 `diffractroom` 的 `d2` 分支逐项一致。
-    let qq: [f64; 3] = [q[0], q[1], q[2]];
-    let dir = e.dir;
-    let proj = |v: [f64; 3]| -> [f64; 3] {
-        let d = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
-        [v[0] - d * dir[0], v[1] - d * dir[1], v[2] - d * dir[2]]
-    };
-    let t1 = {
-        let mut p = proj([1.0, 0.0, 0.0]);
-        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-        if n < 1e-9 { p = proj(e.n1) } else { p = [p[0] / n, p[1] / n, p[2] / n] }
-        p
-    };
-    let t2 = [dir[1] * t1[2] - dir[2] * t1[1], dir[2] * t1[0] - dir[0] * t1[2], dir[0] * t1[1] - dir[1] * t1[0]];
-    let ang = |v: [f64; 3]| -> f64 {
-        let p = proj(v);
-        let a = (p[0] * t2[0] + p[1] * t2[1] + p[2] * t2[2]).atan2(p[0] * t1[0] + p[1] * t1[1] + p[2] * t1[2]);
-        if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
-    };
+fn double_edge_d(mesh: &MeshData, e: &edges::Edge, a: [f64; 3], q: [f64; 3], c: [f64; 3],
+                  k: f64, s_eff: f64) -> (f64, f64) {
+    // ⚠️ `[2026-12-14 重写，见 EVAL13 §3/§4.2]`
+    // 关键：角度参考**必须与单棱路径同一口径**（`edges::edge_frame`：棱中点→相邻三角质心）。
+    // UTD 同时用 `φ−φ'` 与 `φ+φ'`，**对整体平移不为零** ⇒ 随手挑 `+x` 当 t1 会让双棱错而单棱"看起来对"。
+    // 第一次实现就是挑了 `proj(+x)`，缝的对拍因此差 3.6 dB。
+    let (phi_s, phi_r) = edges::double_angles(mesh, e, a, c);
     let g = rart_core::render::diffraction::WedgeGeom {
         n: e.wedge_n,
-        s: s_eff, r: norm(sub(c, qq)),
-        phi_s: ang(sub(a, qq)), phi_r: ang(sub(c, qq)),
+        s: s_eff, r: norm(sub(c, q)),
+        phi_s, phi_r,
         sin2_beta0: 1.0, reflection_sign: 1.0,
     };
-    // 裸系数（无量纲，不含 1/√L 的几何扩散）
+    let _ = q;
     g.bare(k)
 }
 
@@ -874,8 +857,14 @@ pub fn simulate_dir_diff_general(
                 let s3 = norm(sub(rcv, q2));
                 // spread 与 L₂ 的等效源距（棱 2 看到棱 1 的球面波）
                 let spread = 1.0 / (s1 * s2 * s3 * (s1 + s2 + s3)).sqrt();
-                let d1 = double_edge_d(&ed[i], src, q1, q2, k, s2);
-                let d2 = double_edge_d(&ed[j], q1, q2, rcv, k, s1 + s2);
+                let d1 = double_edge_d(mesh, &ed[i], src, q1, q2, k, s2);
+                let d2 = double_edge_d(mesh, &ed[j], q1, q2, rcv, k, s1 + s2);
+                if std::env::var("OMNI_DEBUG5").is_ok() {
+                    let (ps1, pr1) = edges::double_angles(mesh, &ed[i], src, q2);
+                    let (ps2, pr2) = edges::double_angles(mesh, &ed[j], q1, rcv);
+                    eprintln!("[DD] L={L:.4} n1={:.2} n2={:.2} φs1={:.3} φr1={:.3} φs2={:.3} φr2={:.3} |D1|=({:+.3e},{:+.3e}) |D2|=({:+.3e},{:+.3e}) spread={:.3e}",
+                              ed[i].wedge_n, ed[j].wedge_n, ps1, pr1, ps2, pr2, d1.0, d1.1, d2.0, d2.1, spread);
+                }
                 let re = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.cos() - d1.1.sin() * d2.1.sin()));
                 let im = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.sin() + d1.1.sin() * d2.1.cos()));
                 let _ = L;
