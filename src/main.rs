@@ -285,14 +285,22 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let plate_ka: Option<f64> = get("--plate-ka").and_then(|v| v.parse().ok());
     // `--ka-inside`：镜面点**落在有限板内**时也走面积分（覆盖 Fresnel 区截断，`R8`/`W13`）
     let ka_inside = args.iter().any(|a| a == "--ka-inside");
-    let mut ir = match (diff_img, min_excess) {
-        (Some(k), _) => rart_baker::omni::simulate_dir_diff_image(
-            &m, &ab, src, rcv, fs, dur, &dir, aim, k, 0.001),
-        _ => match min_excess {
-        Some(mx) if diff_lit => rart_baker::omni::simulate_dir_diff_lit(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
-        Some(mx) => rart_baker::omni::simulate_dir_diff(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
-        // `--plate-ka` 打开时关掉 `\|F(v)\|/√2` 那个补丁（面元积分负责同一份场，避免算两遍）
-        None => {
+    // ── 衍射：**一条路**（`EVAL09`）
+    //   `k` = 允许的反射跳数（源侧/接收侧各自独立），`lit_ok` = 关掉"受照区不算衍射"的门。
+    //   `--diffraction m [--diff-refl k] [--diff-lit]` 与 `--diff-image k` 走同一个实现；
+    //   `--diff-patch-self m` 退化为 k=0 的别名（连通体排除已内置，不再需要 patch 口径）。
+    let diff_refl: u8 = get("--diff-refl").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let unified_k: Option<(u8, f64, bool)> = if let Some(k) = diff_img {
+        Some((k, 0.001, diff_lit))
+    } else if let Some(mx) = patch_self {
+        Some((diff_refl, mx, diff_lit))
+    } else {
+        min_excess.map(|mx| (diff_refl, mx, diff_lit))
+    };
+    let mut ir = if let Some((k, mx, lit)) = unified_k {
+        rart_baker::omni::simulate_dir_diff_general(&m, &ab, src, rcv, fs, dur, &dir, aim, k, mx, lit)
+    } else {
+        {
             // `--plate-ka`：把"有限薄板的镜面点"交给 Kirchhoff 面积分，并让几何镜像路**跳过**这些组
             // （绝不重复计一份）。三条**必须**的前置判定——缺一条就会把同一份能量算两遍
             // （实测 RS2 diff 的 500 Hz 从 −1.0 dB 变 +10.1 dB）：
@@ -348,7 +356,6 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
             }
             out
         }
-        },
     };
     if order > 1 {
         println!("多阶镜像：阶 ≤{order}，{} 条反射，探索 {} 个候选{}",

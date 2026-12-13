@@ -455,7 +455,12 @@ fn chain_feasible(
         let t = (g.offset - (g.normal[0] * a[0] + g.normal[1] * a[1] + g.normal[2] * a[2])) / den;
         if !(0.0..=1.0).contains(&t) { return false }
         let p = [a[0] + t * (cur[0] - a[0]), a[1] + t * (cur[1] - a[1]), a[2] + t * (cur[2] - a[2])];
-        if early::point_in_group_tri(mesh, g, p, tol).is_none() { return false }
+        // ⚠️ `[2026-12-14]` 反射点必须在**严格内部**（离组边界 ≥1 mm），不接受边界点。
+        //    否则"镜像薄屏自己的平面"会给出反射点==衍射点的**退化路径**：路程相同、`φ` 翻到材料侧、
+        //    UTD 支路变号 ⇒ 与直射衍射**相干抵消**（实测 RS5 把 18.22 ms 从 −3.9 dB 打到 −48.1 dB）。
+        if !early::strict_inside_group(mesh, g, p, tol, 1e-3) { return false }
+        // 另外：反射点不得与链的下一个路点重合（同一件事的廉价兜底）
+        if norm(sub(p, cur)) < 1e-6 { return false }
         cur = p;
     }
     true
@@ -628,10 +633,27 @@ pub fn simulate_dir_diff_image(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     max_k: u8, min_excess: f64,
 ) -> OmniIr {
+    simulate_dir_diff_general(mesh, absorber, src, rcv, fs, duration_s, dir, aim, max_k, min_excess, false)
+}
+
+/// **通用**的一阶衍射 + 反射链（`EVAL09`）：`max_k` 跳反射（源侧/接收侧各自独立），
+/// 可见性用**两集分离**（阴影门只看反射面；衍射段另外排除棱所属连通体）。
+///
+/// `lit_ok = true` ⇒ 关掉"受照区不算衍射"的门（有限板在受照区的边绕射，RS2 需要）。
+///
+/// ⛔ **不该再有"按场景选路由"的开关**：k=0 就是原来的"单阶衍射"，k≥1 覆盖"反射+衍射"。
+/// 两者的差别只是枚举范围，物理口径完全相同。
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_diff_general(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    max_k: u8, min_excess: f64, lit_ok: bool,
+) -> OmniIr {
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let occ = Occluder::new(mesh);
     let ed = edges::extract_edges(mesh, 20.0);
+    let comp = edges::triangle_components(mesh);   // 连通体：一次算、全网格复用
     let tol = 1e-3;
     let mut arrivals: Vec<Arrival> = Vec::new();
     let zero = [0.0f64; N_BANDS];
@@ -695,13 +717,20 @@ pub fn simulate_dir_diff_image(
                     refl[b] *= (1.0 - a).clamp(0.0, 1.0).sqrt();
                 }
             }
-            let require_shadow = sg.is_empty() && rg.is_empty();
+            let require_shadow = !lit_ok && sg.is_empty() && rg.is_empty();
             let check = |q: [f64; 3]| -> bool {
                 chain_feasible(&groups, mesh, sg, src, q, tol)
                     && chain_feasible(&groups, mesh, rg, rcv, q, tol)
             };
-            let paths = edges::diffraction_paths_checked(
-                &occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &check);
+            // ⚠️ `[2026-12-14]` **统一可见性口径（两集分离）**：阴影门只排除"镜像链用到的反射面"，
+            //    衍射段可见性额外排除**棱所属连通体**（否则箱体的另一半顶面三角会挡住它自己的棱）。
+            //    这正是 `--diff-patch-self`（能找 RS6 顶棱、不能叠镜像链）与 `--diffraction`
+            //    （能叠镜像链、丢顶棱）两套互斥口径的病根。见 `edges::diffraction_paths_unified`。
+            let paths = if std::env::var("OMNI_LEGACY_VIS").is_ok() {
+                edges::diffraction_paths_checked(&occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &check)
+            } else {
+                edges::diffraction_paths_unified(&occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &comp, &check)
+            };
             for pth in &paths {
                 let geo = rart_core::render::diffraction::WedgeGeom {
                     n: pth.wedge_n, s: pth.s, r: pth.r, phi_s: pth.phi_s, phi_r: pth.phi_r,
@@ -721,6 +750,18 @@ pub fn simulate_dir_diff_image(
                     let mag = (re * re + im * im).sqrt();
                     amp[b] = mag / pth.length.max(1e-6) * refl[b] * g_emit[b];
                     ph[b] = im.atan2(re);
+                }
+                if std::env::var("OMNI_DEBUG2").is_ok() {
+                    let p0 = sub(pth.point, src);
+                    let p1 = sub(rcv, pth.point);
+                    let ang = |a: [f64; 3], b: [f64; 3]| {
+                        let d = a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+                        (d / (norm(a) * norm(b)).max(1e-12)).clamp(-1.0, 1.0).acos().to_degrees()
+                    };
+                    eprintln!("  [D] t={:7.3} ms sg={:?} rg={:?} L={:.4} n={:.2} φs={:6.2} φr={:6.2} deg(seg)=S{:.1}/R{:.1}",
+                              pth.length/343.0*1e3, sg, rg, pth.length, pth.wedge_n,
+                              pth.phi_s.to_degrees(), pth.phi_r.to_degrees(),
+                              ang(p0, p1), ang(p1, sub(pth.point, [rcv[0], rcv[1], rcv[2]])));
                 }
                 arrivals.push(Arrival { d: pth.length / 343.0, amp, ph, coherent: true });
                 n_diff += 1;
