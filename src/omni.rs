@@ -84,6 +84,23 @@ pub fn simulate_dir_order_ex(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     order: u8, node_budget: usize, fresnel_edge: bool,
 ) -> OmniIr {
+    simulate_dir_order_skip(mesh, absorber, src, rcv, fs, duration_s, dir, aim, order, node_budget,
+                            fresnel_edge, &[])
+}
+
+/// 同 [`simulate_dir_order_ex`]，但把 `skip_groups` 里的平面组**交给 Kirchhoff 面元积分**
+/// （调用方负责积分并把结果加回 IR）。
+///
+/// `[为什么需要]` 有限板即使**镜面点落在板内**，只要板小于第一 Fresnel 区，
+/// 几何光学的 `1/(d₁+d₂)·|R|` 就**高估**（实测 RS4：0.68 m 板在 500 Hz 偏高 +6.7 dB，
+/// 而该带的第一 Fresnel 半径是 1.14 m）。正确做法是面积分——`plate_ka` 在大板时
+/// 自动回到镜像值（判据 `infinite_plate_matches_mirror`），所以这是"一个方法覆盖两种情形"。
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_order_skip(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    order: u8, node_budget: usize, fresnel_edge: bool, skip_groups: &[usize],
+) -> OmniIr {
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol: 1e-3 };
@@ -93,7 +110,7 @@ pub fn simulate_dir_order_ex(
                                   if node_budget == 0 { 200_000 } else { node_budget });
     // 一阶：用带 Fresnel 修正的候选（高阶仍由 image_sources 给）
     let (taps, fzs): (Vec<early::EarlyTap>, Vec<[f64; N_BANDS]>) = if order <= 1 {
-        let v = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, 1e-3, fresnel_edge);
+        let v = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, 1e-3, fresnel_edge, skip_groups);
         (v.iter().map(|(t, _)| t.clone()).collect(), v.into_iter().map(|(_, f)| f).collect())
     } else {
         (is.taps, Vec::new())
@@ -228,7 +245,7 @@ fn simulate_dir_diff_full(
             d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true,
         });
     }
-    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true);
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[]);
     let n_early = pure.len();
     for (t, fz) in &pure {
         let spec = absorber.specular_path(&t.path, &groups);
@@ -354,13 +371,17 @@ fn fresnel_edge_factor(v: f64) -> f64 {
 fn reflective_taps(
     mesh: &MeshData, groups: &[early::PlaneGroup], occ: &Occluder<'_>,
     src: [f64; 3], rcv: [f64; 3], duration_s: f64, tol: f64, fresnel_edge: bool,
+    skip_groups: &[usize],
 ) -> Vec<(early::EarlyTap, [f64; N_BANDS])> {
     let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol };
     let mut out: Vec<(early::EarlyTap, [f64; N_BANDS])> = early::image_sources(
         occ, mesh, groups, src, rcv, &opts, 1, 0).taps
-        .into_iter().map(|t| (t, [1.0; N_BANDS])).collect();
+        .into_iter()
+        .filter(|t| !skip_groups.contains(&t.group))
+        .map(|t| (t, [1.0; N_BANDS])).collect();
     if !fresnel_edge { return out }
     for (gi, g) in groups.iter().enumerate() {
+        if skip_groups.contains(&gi) { continue }
         let n = g.normal;
         // ⚠️ 必须用**源镜像**与收点的连线求交（源/收都在面同侧时直连线不过平面）
         let ds = n[0] * src[0] + n[1] * src[1] + n[2] * src[2] - g.offset;
@@ -562,7 +583,7 @@ pub fn simulate_dir_diff_patch_self(
             d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true,
         });
     }
-    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true);
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[]);
     let n_early = pure.len();
     for (t, fz) in &pure {
         let spec = absorber.specular_path(&t.path, &groups);
@@ -624,7 +645,7 @@ pub fn simulate_dir_diff_image(
     }
 
     // ── 纯镜面反射（一阶）：**有限面 Fresnel 修正**（见 reflective_taps）
-    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true);
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[]);
     let mut n_early = pure.len();
     for (t, fz) in &pure {
         let spec = absorber.specular_path(&t.path, &groups);

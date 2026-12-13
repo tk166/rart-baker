@@ -283,6 +283,8 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     // `--plate-ka <margin_m>`：**镜面点落在板外**但离板 ≤margin 时，用 Kirchhoff 面元积分
     // 补上散射场（代替"把 12 条棱当衍射体相加"）。判据见 `plate_ka` 模块与 `EVAL05 §3.3`。
     let plate_ka: Option<f64> = get("--plate-ka").and_then(|v| v.parse().ok());
+    // `--ka-inside`：镜面点**落在有限板内**时也走面积分（覆盖 Fresnel 区截断，`R8`/`W13`）
+    let ka_inside = args.iter().any(|a| a == "--ka-inside");
     let mut ir = match (diff_img, min_excess) {
         (Some(k), _) => rart_baker::omni::simulate_dir_diff_image(
             &m, &ab, src, rcv, fs, dur, &dir, aim, k, 0.001),
@@ -290,62 +292,64 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         Some(mx) if diff_lit => rart_baker::omni::simulate_dir_diff_lit(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
         Some(mx) => rart_baker::omni::simulate_dir_diff(&m, &ab, src, rcv, fs, dur, &dir, aim, mx),
         // `--plate-ka` 打开时关掉 `\|F(v)\|/√2` 那个补丁（面元积分负责同一份场，避免算两遍）
-        None => rart_baker::omni::simulate_dir_order_ex(&m, &ab, src, rcv, fs, dur, &dir, aim, order, 0,
-                                                       plate_ka.is_none()),
+        None => {
+            // `--plate-ka`：把"有限薄板的镜面点"交给 Kirchhoff 面积分，并让几何镜像路**跳过**这些组
+            // （绝不重复计一份）。三条**必须**的前置判定——缺一条就会把同一份能量算两遍
+            // （实测 RS2 diff 的 500 Hz 从 −1.0 dB 变 +10.1 dB）：
+            //   ① **受照面**：法向背对声源的组（板背面）Kirchhoff 不成立（声要绕过棱才到那儿）；
+            //   ② **遮挡**：两段任一被挡 ⇒ 该"镜面点"不是真实路径；
+            //   ③ **面积上限**：大平面（地板/墙）用几何解更准也更省。
+            let mut skip: Vec<usize> = Vec::new();
+            if let Some(margin) = plate_ka {
+                let groups = rart_core::geom::early::plane_groups(&m, 0.5, 1e-3);
+                let occ = rart_core::geom::bvh::Occluder::new(&m);
+                for (gi, g) in groups.iter().enumerate() {
+                    if g.area > 900.0 { continue }
+                    let Some(sph) = rart_baker::plate_ka::specular_point(g, src, rcv) else { continue };
+                    let inside = rart_core::geom::early::point_in_group_tri(&m, g, sph, 1e-3).is_some();
+                    if inside && !ka_inside { continue }
+                    if !inside && rart_baker::omni::distance_to_group(&m, g, sph) > margin { continue }
+                    let cen = {
+                        let mut acc = [0.0f64; 3]; let mut cnt = 0.0;
+                        for &ti in &g.tris {
+                            for p in m.tri(ti as usize) { for k in 0..3 { acc[k] += p[k] } }
+                            cnt += 3.0;
+                        }
+                        if cnt > 0.0 { [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt] } else { [0.0; 3] }
+                    };
+                    let to_src = sub3(src, cen);
+                    if g.normal[0] * to_src[0] + g.normal[1] * to_src[1] + g.normal[2] * to_src[2] <= 0.0 {
+                        continue;                                  // ① 受照面
+                    }
+                    let u = unit3(sub3(sph, src));
+                    let d_s = norm3(sub3(sph, src));
+                    let v = unit3(sub3(rcv, sph));
+                    let d_r = norm3(sub3(rcv, sph));
+                    if d_s < 1e-9 || d_r < 1e-9 { continue }
+                    if occ.blocked_ray(src, u, 1e-9, d_s - 1e-3, None)
+                        || occ.blocked_ray(sph, v, 1e-9, d_r - 1e-3, None) { continue }   // ② 遮挡
+                    skip.push(gi);
+                }
+            }
+            let mut out = rart_baker::omni::simulate_dir_order_skip(
+                &m, &ab, src, rcv, fs, dur, &dir, aim, order, 0,
+                plate_ka.is_none(), &skip);
+            if !skip.is_empty() {
+                let groups = rart_core::geom::early::plane_groups(&m, 0.5, 1e-3);
+                for &gi in &skip {
+                    if let Some(bands) = rart_baker::plate_ka::plate_ka_bands(
+                        &m, &groups[gi], src, rcv, &ab, 343.0, fs, dur) {
+                        for (b, ch) in bands.iter().enumerate() {
+                            for (i, v) in ch.iter().enumerate() { out.bands[b][i] += v }
+                        }
+                    }
+                }
+                println!("Kirchhoff 面积分：{} 个有限平面组", skip.len());
+            }
+            out
+        }
         },
     };
-    if let Some(margin) = plate_ka {
-        use rart_core::geom::early::{plane_groups, point_in_group_tri};
-        let groups = plane_groups(&m, 0.5, 1e-3);
-        let occ = rart_core::geom::bvh::Occluder::new(&m);
-        let mut added = 0usize;
-        let mut skipped_inside = 0usize;
-        let mut skipped_blocked = 0usize;
-        for g in groups.iter() {
-            let Some(sph) = rart_baker::plate_ka::specular_point(g, src, rcv) else { continue };
-            if point_in_group_tri(&m, g, sph, 1e-3).is_some() {
-                skipped_inside += 1;   // 镜像路已经覆盖，绝不重复计一份
-                continue;
-            }
-            // ⚠️ **受照面判定**：法向背对声源的组（板背面）的"镜面点"在几何上也存在，
-            // 但声波只能绕过棱才到那儿 ⇒ Kirchhoff（用入射场直接照）对背面**不成立**，
-            // 加进来就是把同一份能量算两遍（实测：1 m 板会给出 2 个 1 m² 的组）。
-            let cen = {
-                let mut acc = [0.0f64; 3]; let mut cnt = 0.0;
-                for &ti in &g.tris { for p in m.tri(ti as usize) { for k in 0..3 { acc[k] += p[k] } } cnt += 3.0 }
-                if cnt > 0.0 { [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt] } else { [0.0; 3] }
-            };
-            let n_g = g.normal;
-            let to_src = sub3(src, cen);
-            if n_g[0] * to_src[0] + n_g[1] * to_src[1] + n_g[2] * to_src[2] <= 0.0 {
-                skipped_blocked += 1;
-                continue;
-            }
-            // ⚠️ **再查一次遮挡**：侧面条带的"镜面点"可能被板自己挡住
-            // ⇒ 不加这个判断会把同一份能量算两遍（实测：1 m 板会给出 2 个 1 m² 的组）。
-            let u = unit3(sub3(sph, src));
-            let d_s = norm3(sub3(sph, src));
-            let v = unit3(sub3(rcv, sph));
-            let d_r = norm3(sub3(rcv, sph));
-            if d_s < 1e-9 || d_r < 1e-9 { continue }
-            if occ.blocked_ray(src, u, 1e-9, d_s - 1e-3, None)
-                || occ.blocked_ray(sph, v, 1e-9, d_r - 1e-3, None) {
-                skipped_blocked += 1;
-                continue;
-            }
-            let gap = rart_baker::omni::distance_to_group(&m, g, sph);
-            if gap > margin { continue }
-            if let Some(bands) = rart_baker::plate_ka::plate_ka_bands(&m, g, src, rcv, &ab, 343.0, fs, dur) {
-                for (b, ch) in bands.iter().enumerate() {
-                    for (i, v) in ch.iter().enumerate() { ir.bands[b][i] += v }
-                }
-                added += 1;
-                println!("  Kirchhoff 面元：材质 {} 的平面组（面积 {:.3} m²，镜面点在组外 {:.3} m）",
-                         g.material, g.area, gap);
-            }
-        }
-        println!("Kirchhoff 面元（--plate-ka {margin} m）：补了 {added} 个组；{skipped_inside} 个组镜面点在组内（由镜像路负责）；{skipped_blocked} 个组被遮挡（板背面/侧面）");
-    }
     if order > 1 {
         println!("多阶镜像：阶 ≤{order}，{} 条反射，探索 {} 个候选{}",
                  ir.n_early, ir.nodes, if ir.truncated { "（⚠️ 触节点预算，结果不完整）" } else { "" });
