@@ -446,6 +446,7 @@ fn chain_feasible(
                    p[1] - 2.0 * d * g.normal[1],
                    p[2] - 2.0 * d * g.normal[2]]);
     }
+    let mut pts = vec![[0.0f64; 3]; chain.len()];
     let mut cur = end;
     for i in (0..chain.len()).rev() {
         let g = &groups[chain[i] as usize];
@@ -461,8 +462,29 @@ fn chain_feasible(
         if !early::strict_inside_group(mesh, g, p, tol, 1e-3) { return false }
         // 另外：反射点不得与链的下一个路点重合（同一件事的廉价兜底）
         if norm(sub(p, cur)) < 1e-6 { return false }
+        pts[i] = p;
         cur = p;
     }
+    // ⛔ **R5（`EVAL11 §3`）：真实折线的每一段都必须无遮挡。**
+    //
+    // `[实测 RS6，2026-12-14]` 之前这里只验"点在面内"、**不做遮挡**，而调用方的遮挡检查用的是
+    // **镜像点**（位于物体另一侧）⇒ "真实折线被物体挡住"永远查不出来。后果：
+    // RS6 的「源 → 箱顶反射点」被箱体挡住（1 个交点）却仍被当成合法路径，在 19.18 ms 造出一条
+    // **−10.6 dB** 的假到达（只比首达弱 1.1 dB），压过真实的透射，把首达判据推错 1.45 ms。
+    //
+    // 口径：逐段 `(prev → pts[i])` 用**全网格**判遮挡，只排除**本链用到的反射面**
+    // （否则"贴着反射面出射"那一段会被自己挡住）；与 `EVAL09 §2.1` 的两集分离一致。
+    let mut exclude: Vec<u32> = Vec::new();
+    for gi in chain {
+        if let Some(g) = groups.get(*gi as usize) { exclude.extend_from_slice(&g.tris) }
+    }
+    let occ = Occluder::new(mesh);
+    let mut prev = start;
+    for p in pts.iter() {
+        if occ.blocked_excluding(prev, *p, None, &exclude) { return false }
+        prev = *p;
+    }
+    if occ.blocked_excluding(prev, end, None, &exclude) { return false }
     true
 }
 
@@ -1041,4 +1063,79 @@ pub fn simulate_transmission(
         }
     }
     (OmniIr { fs, bands, n_early: 0, direct_s: r / 343.0, n_diffr: 0, nodes: 0, truncated: false }, n_tx)
+}
+
+#[cfg(test)]
+mod chain_occlusion_tests {
+    //! **R5 判据（`EVAL11 §3`）**：镜像链的每一段**真实折线**都必须无遮挡。
+    //!
+    //! `[为什么必须钉死]` 修前这里只验"反射点落在面内"，遮挡检查用的是**镜像点**
+    //! （位于物体另一侧）⇒ "真实折线被物体挡住"永远查不出来。
+    //! 实测后果：RS6 假造出一条 −10.6 dB 的到达（19.18 ms），把首达判据推错 1.45 ms。
+    use super::chain_feasible;
+    use rart_core::geom::early::plane_groups;
+    use rart_core::geom::obj::MeshData;
+
+    /// 一个 `x∈[x0,x1] × y∈[-1,1] × z∈[0,0.5]` 的盒体；`walls=false` 时只留**顶面**（z=0.5）。
+    fn box_mesh(x0: f64, x1: f64, walls: bool) -> MeshData {
+        let mut m = MeshData::default();
+        let z1 = 0.5;
+        for v in [[x0, -1.0, 0.0], [x1, -1.0, 0.0], [x1, 1.0, 0.0], [x0, 1.0, 0.0],
+                  [x0, -1.0, z1], [x1, -1.0, z1], [x1, 1.0, z1], [x0, 1.0, z1]] {
+            m.verts.push(v);
+        }
+        // 顶面总是要（法向 +z）
+        m.faces.push([4, 5, 6]); m.faces.push([4, 6, 7]);
+        m.mats.push("top".into()); m.mats.push("top".into());
+        m.patches.push(0); m.patches.push(0);
+        if walls {
+            for (i, f) in [[0u32, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                           [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]].iter().enumerate() {
+                m.faces.push([f[0], f[1], f[2]]);
+                m.mats.push("wall".into());
+                m.patches.push(if i < 4 { 1 } else { 1 });
+            }
+        }
+        m
+    }
+
+    /// 找法向 ≈ +z 的平面组。
+    fn top_group(m: &MeshData) -> (Vec<rart_core::geom::early::PlaneGroup>, u32) {
+        let gs = plane_groups(m, 0.5, 1e-3);
+        let (i, _) = gs.iter().enumerate()
+            .max_by(|a, b| a.1.area.partial_cmp(&b.1.area).unwrap()).unwrap();
+        // 顶面：法向 +z 且 offset ≈ 0.5
+        let i2 = gs.iter().position(|g| g.normal[2] > 0.9 && (g.offset - 0.5).abs() < 1e-6)
+            .unwrap_or(i);
+        (gs, i2 as u32)
+    }
+
+    /// **R5a**：源被箱体挡住、但"镜像源 → 衍射点"连线不被挡 ⇒ **必须判不可行**。
+    ///
+    /// 几何：源 (-2,0,0.25)、q = (3,0,0.2)、反射面 = 箱顶 z=0.5。
+    /// 反射点 ≈ (0.273,0,0.5)：真实段「源 → 反射点」在 x=0 处 z≈0.47 < 0.5 ⇒ 穿进箱体左壁。
+    /// 而镜像源 (-2,0,0.75) → q 的连线在 x=0 处 z≈0.53 > 0.5 ⇒ 不穿。
+    #[test]
+    fn r5a_blocked_real_polyline_is_rejected() {
+        let m = box_mesh(0.0, 1.0, true);
+        let (gs, top) = top_group(&m);
+        let src = [-2.0, 0.0, 0.25];
+        let q = [3.0, 0.0, 0.2];
+        let ok = chain_feasible(&gs, &m, &[top], src, q, 1e-3);
+        println!("带侧壁：chain_feasible = {ok}（应 false —— 真实段被箱体挡住）");
+        assert!(!ok, "真实折线被物体挡住时必须判不可行（R5a）");
+    }
+
+    /// **R5b**：同一反射点、同一 q，但**去掉侧壁**（只剩顶面）⇒ **必须判可行**。
+    /// 这条防的是"一刀切禁掉所有反射链"式的过修。
+    #[test]
+    fn r5b_unblocked_real_polyline_is_accepted() {
+        let m = box_mesh(0.0, 1.0, false);
+        let (gs, top) = top_group(&m);
+        let src = [-2.0, 0.0, 0.25];
+        let q = [3.0, 0.0, 0.2];
+        let ok = chain_feasible(&gs, &m, &[top], src, q, 1e-3);
+        println!("只剩顶面：chain_feasible = {ok}（应 true）");
+        assert!(ok, "无遮挡时必须判可行（R5b：防过修）");
+    }
 }
