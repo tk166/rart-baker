@@ -232,7 +232,8 @@ fn simulate_dir_diff_full(
     // 由 `synth_coherent` 在窗内做**复数**求和。
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let occ = Occluder::new(mesh);
-    let ed = edges::extract_edges(mesh, 20.0);
+    // `EVAL13 §11`：junction 候选表用 BVH 预计算（broad phase），窄相位代码不变
+    let ed = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
     let tol = 1e-3;
     let mut arrivals: Vec<Arrival> = Vec::new();
     let zero = [0.0f64; N_BANDS];
@@ -616,7 +617,8 @@ pub fn simulate_dir_diff_patch_self(
     // 由 `synth_coherent` 在窗内做**复数**求和。
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let occ = Occluder::new(mesh);
-    let ed = edges::extract_edges(mesh, 20.0);
+    // `EVAL13 §11`：junction 候选表用 BVH 预计算（broad phase），窄相位代码不变
+    let ed = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
     let tol = 1e-3;
     let mut arrivals: Vec<Arrival> = Vec::new();
     let zero = [0.0f64; N_BANDS];
@@ -693,7 +695,8 @@ pub fn simulate_dir_diff_general(
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let occ = Occluder::new(mesh);
-    let ed = edges::extract_edges(mesh, 20.0);
+    // `EVAL13 §11`：junction 候选表用 BVH 预计算（broad phase），窄相位代码不变
+    let ed = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
     let comp = edges::triangle_components(mesh);   // 连通体：一次算、全网格复用
     let tol = 1e-3;
     let mut arrivals: Vec<Arrival> = Vec::new();
