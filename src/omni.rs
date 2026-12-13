@@ -693,11 +693,24 @@ pub fn simulate_dir_diff_general(
     max_k: u8, min_excess: f64, lit_ok: bool,
 ) -> OmniIr {
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-    let groups = early::plane_groups(mesh, 0.5, 1e-3);
+    // ── 进度埋点（`EVAL14`）：默认静默，`RART_PROGRESS=1` 时每阶段打一行
+    let mut rep = rart_core::progress::Reporter::new("sim");
+    let groups = {
+        let mut st = rep.stage("plane_groups", None);
+        let g = early::plane_groups(mesh, 0.5, 1e-3);
+        st.done_force(g.len() as u64, "groups");
+        g
+    };
     let occ = Occluder::new(mesh);
     // `EVAL13 §11`：junction 候选表用 BVH 预计算（broad phase），窄相位代码不变
-    let ed = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
+    let ed = {
+        let mut st = rep.stage("edges", None);
+        let e = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
+        st.done_force(e.len() as u64, "diffracting_edges");
+        e
+    };
     let comp = edges::triangle_components(mesh);   // 连通体：一次算、全网格复用
+    rep.note("prepared", "ready");
     let tol = 1e-3;
     let mut arrivals: Vec<Arrival> = Vec::new();
     let zero = [0.0f64; N_BANDS];
@@ -745,8 +758,19 @@ pub fn simulate_dir_diff_general(
     let srcs = images_of(src, &groups, max_k);
     let rcvs = images_of(rcv, &groups, max_k);
     let mut n_diff = 0usize;
+    // ⭐ 真正的墙在这儿：`srcs × rcvs` 个组合，每个都要跑一遍全棱枚举
+    let n_combos = (srcs.len() * rcvs.len()) as u64;
+    // 工作量权重：一次组合的成本随"镜像链长度"增长（`chain_feasible` 与排除面都更多）
+    // ⇒ 事先把总权重算好，ETA 才不偏乐观（`EVAL14 §3` 有实测对照）
+    // `[决策 2026-12-14，用户定]` ETA **就是"已做比例 × 已耗时"**，不做成本学习：
+    // 进度条只给主观反馈，成本在组合间不均匀（CR3 前 20 % 组合吃掉 80 % 时间）反而说明
+    // 任何"聪明"的估计都会在中间跳来跳去 —— 均匀递增的百分比比"忽高忽低的精确值"更可接受。
+    let mut combo_i: u64 = 0;
+    {
+    let mut st = rep.stage("diffraction", Some(n_combos));
     for (si, sg) in &srcs {
         for (ri, rg) in &rcvs {
+            combo_i += 1;
             let mut exclude: Vec<u32> = Vec::new();
             for gi in sg.iter().chain(rg.iter()) {
                 if let Some(g) = groups.get(*gi as usize) { exclude.extend_from_slice(&g.tris) }
@@ -810,7 +834,11 @@ pub fn simulate_dir_diff_general(
                 arrivals.push(Arrival { d: pth.length / 343.0, amp, ph, coherent: true });
                 n_diff += 1;
             }
+            // 进度：单调递增的组合计数（`done/total` 由 Reporter 换算成百分比与 ETA）
+            st.done(combo_i, &format!("src_chain{}x{}", sg.len(), rg.len()));
         }
+    }
+    drop(st);   // 阶段完成行（不受节流）
     }
 
     if std::env::var("OMNI_DEBUG").is_ok() {
@@ -898,7 +926,12 @@ let n = (duration_s * fs) as usize;
     }
     // 窗宽：可用环境变量扫（倍频程带在 1 kHz 的相关时间约 1.4 ms）
     let win_ms: f64 = std::env::var("OMNI_WIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-    synth_coherent(&arrivals, &mut bands, fs, n, win_ms * 1e-3);
+    {
+        let mut st = rep.stage("synth", Some(arrivals.len() as u64));
+        synth_coherent(&arrivals, &mut bands, fs, n, win_ms * 1e-3);
+        st.done_force(arrivals.len() as u64, "taps");
+    }
+    rep.finish();
     n_early += 0;
     OmniIr { fs, bands, n_early, direct_s: r0 / 343.0, n_diffr: n_diff, nodes: 0, truncated: false }
 }
