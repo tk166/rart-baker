@@ -8,7 +8,7 @@ use rart_core::bundle::{
 fn bundle_with(modes: Vec<Mode>, normals_inward: bool, open_edges: usize) -> Bundle {
     let mut materials = std::collections::BTreeMap::new();
     materials.insert("wall".to_string(), Material {
-        absorption: vec![0.2; 6], scattering: vec![0.1; 6],
+        absorption: vec![0.2; 6], scattering: vec![0.1; 6], transmission_loss: vec![]
     });
     Bundle {
         manifest: Manifest {

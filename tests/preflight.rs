@@ -8,7 +8,7 @@ use rart_core::room::prep::Mesh;
 
 fn mats(alpha: f64) -> Materials {
     let mut m = std::collections::BTreeMap::new();
-    m.insert("wall".to_string(), Material { absorption: vec![alpha; 6], scattering: vec![0.1; 6] });
+    m.insert("wall".to_string(), Material { absorption: vec![alpha; 6], scattering: vec![0.1; 6], transmission_loss: vec![] });
     Materials { band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0], materials: m }
 }
 
