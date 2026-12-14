@@ -783,6 +783,16 @@ fn cmd_build(args: &[String]) -> i32 {
         nev: get("--nev").and_then(|v| v.parse().ok()).unwrap_or(6),
         fs: get("--fs").and_then(|v| v.parse().ok()).unwrap_or(2000.0),
         short_delay: get("--short-delay").unwrap_or("").to_string(),
+        // `[S0-C]` 温湿度必须能传：BRAS 每个场景都有自己的实测值
+        air: rart_core::phys::air::AirParams {
+            temperature_c: get("--temperature").and_then(|v| v.parse().ok()).unwrap_or(20.0),
+            relative_humidity_pct: get("--humidity").and_then(|v| v.parse().ok()).unwrap_or(50.0),
+            pressure_kpa: 101.325,
+            band_eval: match get("--air-at") {
+                Some("lower") => rart_core::phys::air::BandFreqEval::LowerBoundary,
+                _ => rart_core::phys::air::BandFreqEval::Center,
+            },
+        },
     };
     println!("=== 一键烘焙 ===");
     let t0 = std::time::Instant::now();

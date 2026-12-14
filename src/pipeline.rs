@@ -199,6 +199,9 @@ pub struct BuildOpts {
     pub fs: f64,
     /// 短延迟处理策略：`clamp` / `drop`；空串 = 报错（默认，最严格）
     pub short_delay: String,
+    /// **空气吸收参数**（`S0-C`）。原来 `BuildOpts` 没有这个字段 ⇒ ART 永远用默认 50 %RH/20 °C，
+    /// 而 BRAS 每个场景都给了实测温湿度（CR2 19.5/41.7、CR3 22.4/40.9、CR4 20.9/37.5）。
+    pub air: rart_core::phys::air::AirParams,
 }
 
 impl Default for BuildOpts {
@@ -207,6 +210,7 @@ impl Default for BuildOpts {
             mesh: PathBuf::new(), materials_csv: PathBuf::new(),
             out: PathBuf::new(), work: PathBuf::new(),
             points: 20.0, rays: 500, nev: 6, fs: 2000.0, short_delay: String::new(),
+            air: rart_core::phys::air::AirParams::default(),
         }
     }
 }
@@ -279,6 +283,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
         "-o".into(), opts.work.display().to_string(),
         "--points".into(), opts.points.to_string(),
         "--rays".into(), opts.rays.to_string(),
+        // `[S0-C]` 温湿度必须落进 ART —— 否则永远用默认 50 %RH/20 °C，
+        // 与 BRAS 给出的实测值不符（CR4 是 20.9 °C / 37.5 %RH）。
+        "--temperature".into(), format!("{}", opts.air.temperature_c),
+        "--humidity".into(), format!("{}", opts.air.relative_humidity_pct),
+        // 空气吸收口径：`center` = fc（BRAS/ISO），`lower` = fc/√2（raves）
+        "--air-at".into(), match opts.air.band_eval {
+            rart_core::phys::air::BandFreqEval::Center => "center".into(),
+            rart_core::phys::air::BandFreqEval::LowerBoundary => "lower".into(),
+        },
     ])?;
 
     // ⑤ MoD-ART 模态分解
@@ -428,6 +441,13 @@ fn mean_alpha(b: &Bundle) -> [f64; rart_core::room::absorption::N_BANDS] {
 /// （用 Sabine 当参照会误判：ART/Sabine 从 0.99 掉到 0.58，而 ART/Eyring 稳定在 1.001）。
 /// ⇒ 判据必须是 "vs Eyring"，否则**会把正确的实现判成错的**。
 pub fn t60_vs_analytic(b: &Bundle) -> Vec<T60Row> {
+    t60_vs_analytic_with(b, rart_core::phys::air::AirParams::default())
+}
+
+/// 同 [`t60_vs_analytic`]，但显式给定空气参数（`S0-C`：口径不许隐式）。
+pub fn t60_vs_analytic_with(
+    b: &Bundle, air_params: rart_core::phys::air::AirParams,
+) -> Vec<T60Row> {
     use rart_core::room::absorption::N_BANDS;
     let alpha = mean_alpha(b);
     let v = b.topology.volume_m3;
@@ -447,11 +467,14 @@ pub fn t60_vs_analytic(b: &Bundle) -> Vec<T60Row> {
         // ⚠️⚠️ **口径（raves 的做法，见 tools/raves_fixture/modart_analytic.py）**：
         // ① Eyring 必须含**空气吸收** `4mV`，否则小屋高频会"凭空偏短"
         //    （`[实测]` 4 kHz 时 4mV 能占总量的三十几个百分点）；
-        // ② 空气吸收按**频段下边界** `fc/√2` 取，不是中心频率
-        //    （raves `air_absorption_tools.py:139`：`low_boundary = fc/fd`）。
-        //    弄错这一条，4 kHz 会差 ~10%（raves 自己对拍时就踩过，见其脚本头注释）。
-        let f_air = rart_core::phys::air::octave_lower_boundary(fc);
-        let m = rart_core::phys::air::db_per_m_to_m(rart_core::phys::air::db_per_m(f_air, 50.0, 20.0, 101.325));
+        // ② `[S0-C 改判 2026-12-14]` 空气吸收必须用**中心频率** `fc`，不是下边界 `fc/√2`。
+        //
+        //    旧注释说"raves 用下边界，弄错 4 kHz 差 ~10 %"——**那是 raves 自己的口径**。
+        //    `[实测]` 用 CR4 官方 S/V + 面积加权 ᾱ 算 Eyring：
+        //      `fc`    六带偏差 +0.4 / −0.0 / −0.1 / +0.0 / **+0.3 %**
+        //      `fc/√2` 六带偏差 +1.1 / +0.7 / +1.5 / +5.0 / **+16.3 %**
+        //    ⇒ **BRAS 的 `fitted_estimates` 是按中心拟合的**，复算也必须用中心。
+        let m = air_params.m_per_m_at_band(fc);
         let t_sab = if s > 0.0 { 0.161 * v / (s * a) } else { f64::NAN };
         let mut t_eyr = if s > 0.0 { rart_core::phys::analytic::eyring(v, s, a, m) } else { f64::NAN };
         if !t_eyr.is_finite() { t_eyr = f64::NAN }
