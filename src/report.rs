@@ -96,6 +96,52 @@ impl BakeReport {
         Self::from_poles_with(modes, centers_hz, rart_core::Convention::default(), None)
     }
 
+    /// **优先用产物里的 `band_summary`**（`S1-B`，2026-12-14）。
+    ///
+    /// `[为什么]` EDC 需要 SSM + delays + etendues，而这三样只在**烘焙时**有；
+    /// 产物若带了 `band_summary`（`method == "edc"`），消费者就不必降级成最慢极点。
+    /// 这是解除 `PLAN22_3 §7` 阻塞 **B-1** 的唯一途径。
+    ///
+    /// 缺 `band_summary`（旧产物）时退回 [`Self::from_poles`] 并在 `note` 里写明降级。
+    pub fn from_bundle(b: &rart_core::bundle::Bundle) -> Self {
+        let centers: Vec<f64> = if b.materials.band_centers_hz.is_empty() {
+            crate::DEFAULT_BANDS_HZ.to_vec()
+        } else { b.materials.band_centers_hz.clone() };
+        let conv = rart_core::Convention::default();
+        if b.poles.band_summary.is_empty() {
+            let mut r = Self::from_poles(&b.poles.modes, &centers);
+            r.note = format!("{}（⚠️ 产物无 band_summary，已降级）", r.note);
+            return r;
+        }
+        let bands = centers.iter().enumerate().map(|(i, &fc)| {
+            let s = b.poles.band_summary.get(i);
+            BandMetric {
+                band_hz: fc,
+                t30_s: s.and_then(|s| s.t30_s).unwrap_or(f64::NAN),
+                edt_s: s.and_then(|s| s.edt_s).unwrap_or(f64::NAN),
+                c50_db: f64::NAN, c80_db: f64::NAN, d50: f64::NAN, ts_ms: f64::NAN,
+            }
+        }).collect::<Vec<_>>();
+        let methods: Vec<&str> = b.poles.band_summary.iter().map(|s| s.method.as_str()).collect();
+        let short: Vec<usize> = b.poles.band_summary.iter().enumerate()
+            .filter(|(_, s)| s.record_short).map(|(i, _)| i).collect();
+        // ⚠️ `[判据抓到的真缺陷]` 这里原来只看 `method`，于是"口径是 EDC"就被判成
+        // 「可用」——**哪怕该带的记录根本没到 −35 dB（`H6` 闸 ① 不通过）**。
+        // 记录不足时 T30 是**拟合出来的假值**（SRIRACHA 125 Hz 曾因此偏 −32 %）。
+        let acceptable = short.is_empty() && methods.iter().all(|m| {
+            rart_core::T60Summary::parse(m).map(|t| t.is_acceptable_for_verification()).unwrap_or(false)
+        });
+        Self {
+            source: Source::Poles, fs: f64::NAN, bands,
+            note: format!(
+                "口径 {}（逐带 {:?}）；{}；记录不足的带 {:?}（`H6` 闸）",
+                conv, methods,
+                if acceptable { "可用" } else if !short.is_empty() { "⛔ 有频带记录不足（`H6` 闸），**不可用于验收**" } else { "⛔ 不与 ISO 3382-1 同口径，**不可用于验收**" },
+                short
+            ),
+        }
+    }
+
     /// 带显式口径 + EDC 回调的版本。
     ///
     /// `edc_fn(band)` 给出该带的 `EdcResult`（由 `modart::edc` 递推得到）；

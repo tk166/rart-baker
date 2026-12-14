@@ -899,7 +899,7 @@ fn cmd_report(args: &[String]) -> i32 {
             };
             rart_baker::BakeReport::from_ir(&ir, fs, &centers)
         }
-        None => rart_baker::BakeReport::from_poles(&b.poles.modes, &centers),
+        None => rart_baker::BakeReport::from_bundle(&b),
     };
 
     println!("=== 报告（{:?}）===", rep.source);

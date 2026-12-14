@@ -228,7 +228,7 @@ fn cmd_from_raves(args: &[String]) -> rart_core::Result<()> {
         },
         geometry: mesh.to_bundle_geometry(),
         materials,
-        poles: Poles { modes, modes_per_band, paths: Some(table) },
+        poles: Poles { modes, modes_per_band, band_summary: Vec::new(), paths: Some(table) },
         kernels: None,
         topology: topo,
     };
@@ -763,46 +763,56 @@ fn cmd_modart(args: &[String]) -> rart_core::Result<()> {
         println!("  ⚠️ MoD-ART.csv 为空 ⇒ 只打印我方结果，不对拍");
     }
 
-    let mut band = 1usize;
+    // `[S1-B / REV-F4]` **与 `bake` 共用同一个求解步骤**。
+    let materials = load_raves_materials(&dir.join("materials.csv"))?;
+    let etendues = read_csv_floats(&dir.join("path_etendues.csv"))?;
+    let n_paths = delays.len();
+    let recipe = ModartRecipe {
+        fs, nev, short_delay: format!("{short_mode:?}"),
+        t60_thresh, num_thresh, lu: format!("{:?}", parse_lu(args)?),
+        sigma: arg_value(args, "--sigma").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+        stop_on_stagnation: args.iter().any(|a| a == "--stop-on-stagnation"),
+        n_paths, delay_sum: delays.iter().map(|&d| d as u64).sum(),
+        kernels: kernel_fingerprints(dir)?,
+    };
+    let (modes, band_summary) = match ModartCache::load(&dir.join(MODART_CACHE), &recipe)? {
+        Some(c) => {
+            println!("  ♻️ 复用已有结果（{} 个模态，ARPACK 不重跑）", c.modes.len());
+            (c.modes, c.band_summary)
+        }
+        None => {
+            let (m, bs) = solve_poles_edc(SolveCtx {
+                dir, fs, nev, t60_thresh, num_thresh, sigma: recipe.sigma,
+                stop_on_stagnation: recipe.stop_on_stagnation,
+                lu_backend: parse_lu(args)?,
+                materials: &materials, delays: &delays, etendues: &etendues, n_paths,
+            })?;
+            ModartCache { recipe: recipe.clone(), modes: m.clone(), band_summary: bs.clone() }
+                .save(&dir.join(MODART_CACHE))?;
+            (m, bs)
+        }
+    };
+
+    // 与 raves 的 MoD-ART.csv 对拍（按其 band 分组、降序）
     let mut all_pass = true;
-    loop {
-        let kpath = dir.join(format!("ART_kernel_band_{band}.mtx"));
-        if !kpath.exists() { break }
-        let kernel = read_mtx(&kpath)?;
-        let ss = rart_core::modart::ssm::build_ssm(&kernel, &delays)?;
-        print!("  频段 {band}：SSM {}×{}，nnz {}", ss.size, ss.size, ss.ssm.nnz());
-
-        let t0 = std::time::Instant::now();
-        let set = rart_core::modart::PoleSolver::solve(
-            &rart_core::modart::arpack::ArpackSolver::default(), &ss.ssm, nev, 1.0)?;
-        let mut t60: Vec<f64> = (0..set.right.len())
-            .map(|i| rart_core::modart::ssm::eig_to_t60(set.right[i].0.re, fs))
-            .collect();
+    for (band, refs) in ref_by_band.iter() {
+        let mut t60: Vec<f64> = modes.iter().filter(|m| m.band as usize == *band)
+            .map(|m| m.t60).collect();
         t60.sort_by(|a, b| b.total_cmp(&a));
-        println!("  → {} 个极点，{:?}", t60.len(), t0.elapsed());
-
-        if let Some(refs) = ref_by_band.get(&band) {
-            let n = t60.len().min(refs.len());
-            let mut worst = 0.0f64;
+        let n = t60.len().min(refs.len());
+        let mut worst = 0.0f64;
+        for i in 0..n { worst = worst.max((t60[i] - refs[i]).abs() / refs[i]); }
+        let ok = worst < 0.02;
+        all_pass &= ok;
+        println!("  频段 {band}：与前 {n} 个 raves 模态的最大相对误差 {:.4}%  {}",
+                 worst * 100.0, if ok { "✅" } else { "❌" });
+        if n <= 8 {
             for i in 0..n {
-                let rel = (t60[i] - refs[i]).abs() / refs[i];
-                worst = worst.max(rel);
-            }
-            let ok = worst < 0.02;
-            all_pass &= ok;
-            println!("      与前 {n} 个 raves 模态的最大相对误差 {:.4}%  {}",
-                     worst * 100.0, if ok { "✅" } else { "❌" });
-            if n <= 8 {
-                for i in 0..n {
-                    println!("        #{i}  我方 {:.6}  raves {:.6}", t60[i], refs[i]);
-                }
+                println!("        #{i}  我方 {:.6}  raves {:.6}", t60[i], refs[i]);
             }
         }
-        band += 1;
     }
-    if band == 1 {
-        return Err("找不到 ART_kernel_band_1.mtx".into());
-    }
+    let _ = &band_summary; // 已随缓存落盘，供 `bake` 复用
     if ref_by_band.is_empty() {
         return Ok(());
     }
@@ -838,6 +848,162 @@ fn read_modart_t60(p: &Path) -> rart_core::Result<std::collections::BTreeMap<usi
         v.sort_by(|a, b| b.total_cmp(&a));
     }
     Ok(out)
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// `[S1-B]` 单一模态分解步骤（`modart` 与 `bake` 共用，消除 `REV-F4` 双跑）
+// ═══════════════════════════════════════════════════════════════════════════
+
+const MODART_CACHE: &str = "modart_cache.json";
+
+/// **内容指纹**：输入变了就必须重算，所以不能只看文件名/时间。
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug, Clone)]
+struct ModartRecipe {
+    fs: f64,
+    nev: usize,
+    short_delay: String,
+    t60_thresh: Option<f64>,
+    num_thresh: Option<usize>,
+    lu: String,
+    sigma: f64,
+    stop_on_stagnation: bool,
+    n_paths: usize,
+    delay_sum: u64,
+    /// 每个 kernel 的 (文件名, 字节数, mtime 秒)
+    kernels: Vec<(String, u64, u64)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ModartCache {
+    recipe: ModartRecipe,
+    modes: Vec<rart_core::bundle::Mode>,
+    #[serde(default)]
+    band_summary: Vec<rart_core::bundle::BandSummary>,
+}
+
+impl ModartCache {
+    /// 读取并在指纹匹配时返回；**不匹配或读失败都返回 `None`**（→ 重算，不算错）。
+    fn load(p: &std::path::Path, want: &ModartRecipe) -> rart_core::Result<Option<Self>> {
+        let Ok(txt) = std::fs::read_to_string(p) else { return Ok(None) };
+        match serde_json::from_str::<Self>(&txt) {
+            Ok(c) if &c.recipe == want && !c.modes.is_empty() => Ok(Some(c)),
+            Ok(c) => {
+                println!("  ℹ️ 缓存指纹不匹配 ⇒ 重算（旧 fs={} nev={}，新 fs={} nev={}）",
+                         c.recipe.fs, c.recipe.nev, want.fs, want.nev);
+                Ok(None)
+            }
+            Err(e) => { println!("  ⚠️ 缓存无法解析（{e}）⇒ 重算"); Ok(None) }
+        }
+    }
+    fn save(&self, p: &std::path::Path) -> rart_core::Result<()> {
+        let txt = serde_json::to_string(self).map_err(|e| format!("序列化缓存: {e}"))?;
+        std::fs::write(p, txt).map_err(|e| format!("写 {}: {e}", p.display()))?;
+        Ok(())
+    }
+}
+
+/// 列出 `ART_kernel_band_*.mtx` 的指纹（按 band 升序）。
+fn kernel_fingerprints(dir: &std::path::Path) -> rart_core::Result<Vec<(String, u64, u64)>> {
+    let mut out = Vec::new();
+    let mut band = 1usize;
+    while dir.join(format!("ART_kernel_band_{band}.mtx")).exists() {
+        let name = format!("ART_kernel_band_{band}.mtx");
+        let p = dir.join(&name);
+        let md = std::fs::metadata(&p).map_err(|e| format!("stat {name}: {e}"))?;
+        let mtime = md.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()).unwrap_or(0);
+        out.push((name, md.len(), mtime));
+        band += 1;
+    }
+    Ok(out)
+}
+
+struct SolveCtx<'a> {
+    dir: &'a std::path::Path,
+    fs: f64,
+    nev: usize,
+    t60_thresh: Option<f64>,
+    num_thresh: Option<usize>,
+    sigma: f64,
+    stop_on_stagnation: bool,
+    lu_backend: rart_core::modart::sparselu::LuBackend,
+    materials: &'a rart_core::bundle::Materials,
+    delays: &'a [u32],
+    etendues: &'a [f64],
+    n_paths: usize,
+}
+
+/// **唯一**的「kernel → SSM → ARPACK → 残差 → 极点 / EDC」实现。
+///
+/// 返回值 `band_summary` 的顺序与 band 升序一致（下标 0 = 第 1 带）。
+fn solve_poles_edc(c: SolveCtx<'_>) -> rart_core::Result<(
+    Vec<rart_core::bundle::Mode>, Vec<rart_core::bundle::BandSummary>)> {
+    let et_f32: Vec<f32> = c.etendues.iter().map(|&x| x as f64 as f32).collect();
+    let weights: Vec<f64> = c.etendues.to_vec();
+    let edc_rec = rart_core::modart::edc::Recursion {
+        fs: c.fs,
+        // 记录长度：4 s（fs=2000 ⇒ 8000 步）。`H6` 闸会独立判定"够不够"。
+        steps: ((c.fs * 4.0) as usize).max(4000),
+        floor: 1e-7,
+        floor_hold: 16,
+        min_record_ratio: 0.9,
+    };
+    let mut all_modes = Vec::new();
+    let mut band_summary = Vec::new();
+    let mut band = 1usize;
+    while c.dir.join(format!("ART_kernel_band_{band}.mtx")).exists() {
+        let kernel = read_mtx(&c.dir.join(format!("ART_kernel_band_{band}.mtx")))?;
+        let ss = rart_core::modart::ssm::build_ssm(&kernel, c.delays)?;
+
+        let t0 = std::time::Instant::now();
+        // `[REV-F4]` 参数**这次真的传进求解器了**（旧 `cmd_modart` 只打印不传）。
+        let mut arp = rart_core::modart::arpack::ArpackSolver::default();
+        arp.sample_rate = c.fs;
+        arp.num_thresh = c.num_thresh.or(Some(c.nev));
+        arp.t60_thresh = c.t60_thresh;
+        arp.stop_on_stagnation = c.stop_on_stagnation;
+        arp.lu_backend = c.lu_backend;
+        let set = rart_core::modart::PoleSolver::solve(&arp, &ss.ssm, c.nev, c.sigma)?;
+        let solve_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let opts = rart_core::modart::residue::ResidueOpts {
+            kernel: &kernel, etendues: &et_f32, num_paths: c.n_paths,
+        };
+        let res = rart_core::modart::residue::extract(&set, &opts, ss.size)?;
+        let bands = vec![band as u32; set.right.len()];
+        let poles = rart_core::modart::residue::to_poles(&set, &res, &bands, c.fs)?;
+
+        // 逐带 EDC（**复用同一个 `ss`**，不再建一次）
+        let dec = rart_core::modart::edc::energy_decay2(&ss, &weights, edc_rec);
+        let r = rart_core::modart::edc::fit_edc_checked(
+            &dec.energy, edc_rec.fs, edc_rec.min_record_ratio);
+        let fc = c.materials.band_centers_hz.get(band - 1).copied().unwrap_or(f64::NAN);
+        println!("  频段 {band}：EDC T30={:?} T20={:?} 残差 {:.2} dB（{} 样本）{}",
+                 r.t30, r.t20, r.t30_rms_db, r.t30_samples,
+                 if r.record_short {
+                     format!("  ⛔ 记录不足（末端 {:.1} dB）", r.tail_db)
+                 } else { String::new() });
+        println!("  频段 {band}：{} 模态，求极点 {solve_ms:.0} ms，前 3 个 T60 = {:?}",
+                 poles.modes.len(),
+                 poles.modes.iter().take(3).map(|m| (m.t60 * 1000.0).round() / 1000.0)
+                      .collect::<Vec<_>>());
+        band_summary.push(rart_core::bundle::BandSummary {
+            band_hz: fc, method: "edc".into(), count: set.right.len(),
+            t30_s: r.t30, t20_s: r.t20,
+            edt_s: None, // 递推法只给 T20/T30；EDT 需 0…−10 dB 窗口，另行开启
+            fit_rms_db: if r.t30_rms_db.is_finite() { Some(r.t30_rms_db) } else { None },
+            record_short: r.record_short,
+            tail_db: Some(r.tail_db),
+        });
+        all_modes.extend(poles.modes);
+        band += 1;
+    }
+    if all_modes.is_empty() {
+        return Err("找不到任何 ART_kernel_band_*.mtx".into());
+    }
+    Ok((all_modes, band_summary))
 }
 
 /// **完整自研管线**：ART 核 → 延迟线状态空间 → 极点 → 残差 → `.sabundle`。
@@ -890,43 +1056,44 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
     let materials = load_raves_materials(&dir.join("materials.csv"))?;
     let mesh = load_raves_obj_bound(&dir.join("mesh.obj"), &materials)?;
 
-    let mut all_modes = Vec::new();
+    // ── `[S1-B]` 模态分解 + 逐带 EDC：**一次 SSM、一次 ARPACK**
+    //
+    // `[为什么]` 旧实现里 `modart` 与 `bake` 各跑一遍 ARPACK（`REV-F4`）：
+    // 同一份 kernel、同一个 SSM，烧两遍 ≥5 min，而且**第一遍的
+    // `t60_thresh` / `num_thresh` 参数根本没进求解器**（`legacy.rs` 只打印不传）。
+    // 现在两边都调 [`solve_poles_edc`]，并落一份带内容指纹的缓存
+    // （`modart_cache.json`）⇒ 第二遍直接复用，且**参数失配时自动重算**。
+    let recipe = ModartRecipe {
+        fs, nev, short_delay: format!("{short_mode:?}"),
+        t60_thresh, num_thresh, lu: format!("{:?}", parse_lu(args)?),
+        sigma: arg_value(args, "--sigma").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+        stop_on_stagnation: args.iter().any(|a| a == "--stop-on-stagnation"),
+        n_paths, delay_sum: delays.iter().map(|&d| d as u64).sum(),
+        kernels: kernel_fingerprints(dir)?,
+    };
+    let (mut all_modes, band_summary) = match ModartCache::load(&dir.join(MODART_CACHE), &recipe)? {
+        Some(c) => {
+            println!("  ♻️ 复用 modal 阶段结果（{} 个模态 / {} 带，ARPACK 不重跑）",
+                     c.modes.len(), c.band_summary.len());
+            (c.modes, c.band_summary)
+        }
+        None => {
+            let (m, bs) = solve_poles_edc(SolveCtx {
+                dir, fs, nev, t60_thresh, num_thresh, sigma: recipe.sigma,
+                stop_on_stagnation: recipe.stop_on_stagnation,
+                lu_backend: parse_lu(args)?,
+                materials: &materials, delays: &delays, etendues: &etendues, n_paths,
+            })?;
+            ModartCache { recipe: recipe.clone(), modes: m.clone(), band_summary: bs.clone() }
+                .save(&dir.join(MODART_CACHE))?;
+            (m, bs)
+        }
+    };
+    let per_band: usize = all_modes.iter().map(|m| m.band as usize).max().unwrap_or(0);
+
     let mut first = true;
-    let mut band = 1usize;
     let mut path_indexing: Option<Vec<i32>> = None;
-    while dir.join(format!("ART_kernel_band_{band}.mtx")).exists() {
-        let kernel = read_mtx(&dir.join(format!("ART_kernel_band_{band}.mtx")))?;
-        let ss = rart_core::modart::ssm::build_ssm(&kernel, &delays)?;
-
-        let t0 = std::time::Instant::now();
-        // 停止策略：对齐 raves 的 `real_positive_search`（PLAN14 方案 B）。
-        // 默认 `t60_thresh = 0.5`（raves 的 `T60_threshold`）、`num_thresh = nev`。
-        // 旧行为（必须凑够 nev 个正实极点）用 `--t60-thresh 0 --num-thresh <nev>` 之外的组合复现：
-        // 传 `--no-t60-stop`。
-        let mut arp = rart_core::modart::arpack::ArpackSolver::default();
-        arp.sample_rate = fs;
-        arp.num_thresh = num_thresh.or(Some(nev));
-        arp.t60_thresh = t60_thresh;
-        arp.stop_on_stagnation = args.iter().any(|a| a == "--stop-on-stagnation");
-        arp.lu_backend = parse_lu(args)?;
-        let sigma: f64 = arg_value(args, "--sigma").and_then(|v| v.parse().ok()).unwrap_or(1.0);
-        let set = rart_core::modart::PoleSolver::solve(&arp, &ss.ssm, nev, sigma)?;
-        let solve_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let opts = rart_core::modart::residue::ResidueOpts {
-            kernel: &kernel,
-            etendues: &etendues.iter().map(|&x| x as f32).collect::<Vec<_>>(),
-            num_paths: n_paths,
-        };
-        let res = rart_core::modart::residue::extract(&set, &opts, ss.size)?;
-        let bands = vec![band as u32; set.right.len()];
-        let poles = rart_core::modart::residue::to_poles(&set, &res, &bands, fs)?;
-        println!("  频段 {band}：{} 模态，求极点 {solve_ms:.0} ms，前 3 个 T60 = {:?}",
-                 poles.modes.len(),
-                 poles.modes.iter().take(3).map(|m| (m.t60 * 1000.0).round() / 1000.0)
-                      .collect::<Vec<_>>());
-        all_modes.extend(poles.modes);
-
+    for band in 1..=per_band {
         if first {
             // 路径索引只需一次（几何量）
             let (idx, n_bad) = load_raves_path_indexing_lenient(
@@ -935,7 +1102,8 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
             path_indexing = Some(idx);
             first = false;
         }
-        band += 1;
+        let _ = band;
+        break;
     }
     if all_modes.is_empty() {
         return Err("找不到任何 ART_kernel_band_*.mtx".into());
@@ -994,7 +1162,11 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
         },
         geometry: mesh.to_bundle_geometry(),
         materials,
-        poles: rart_core::bundle::Poles { modes: all_modes, modes_per_band: per_band, paths: Some(table) },
+        poles: rart_core::bundle::Poles {
+            modes: all_modes, modes_per_band: per_band,
+            band_summary,   // `[S1-B]` 逐带 EDC 汇总，带口径标签
+            paths: Some(table),
+        },
         kernels: None,
         topology: rart_core::bundle::Topology {
             open_edges: rart_core::prep::repair::count_open_edges(&mesh),
