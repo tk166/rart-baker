@@ -1114,22 +1114,63 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
     let idx = path_indexing.unwrap();
     let mut pairs: Vec<Option<u32>> = idx.iter()
         .map(|&v| if v < 0 { None } else { Some(v as u32) }).collect();
-    // 无效项：给它们追加独立槽位（与 from-raves 同一策略）
+    // ── 无效对（同平面相邻 / 被遮挡）的槽位分配
+    //
+    // ⚠️⚠️ `[2026-12-14 实测，CR4]` 旧实现给**每个**无效对一条独立槽位
+    // （`NOTE_neg1_blackout.md` 的方案 3），在 12 patch 的小算例上验过。
+    // 但槽位数 = `n_patch² − n_path` 是**规模平方**的：
+    //
+    // | 场景 | patch | 无效对 | 槽位 | `poles.json` |
+    // |---|---|---|---|---|
+    // | 玩具（笔记）| 12 | 24 | 24+ | KB |
+    // | CR2 | 508 | 242 478 | 25.8 万 | 0.55 GB（24 模态）|
+    // | **CR4** | 1685 | **2 837 327** | **284 万** | **≈5.8 GB**（36 模态）|
+    //
+    // 5.8 GB 的 `serde_json::to_vec_pretty` 峰值要 ~11 GB ⇒ **16 GB 机器必 OOM**。
+    // ⇒ 默认改成「所有无效对共用**一个**槽位，值为 **0**」：
+    //   无效对物理上就是**没有传播路径**，贡献应当恰为 0；
+    //   旧方案填该模态**均值**，等于给 284 万个对每个都加一份能量 —— 那不是近似，
+    //   是随规模放大的错误（小算例上看起来只差 35 %，是因为只多算了 24 份）。
+    //
+    // ⚠️ 这**改变了渲染口径**：`NOTE_neg1_blackout.md` 的方案 3 是在 RAC 上验过的，
+    //    「共用零值槽」还**没有**在 RAC 上复验 ⇒ 记为阻塞 **B-7**。
+    //    用 `--invalid-slots per-pair` 可回到旧行为（小场景）。
+    let invalid_slots = match arg_value(args, "--invalid-slots").as_deref() {
+        Some("per-pair") => "per-pair",
+        _ => "shared",
+    };
     let mut next_slot = all_modes.first().map_or(0, |m| m.left.len());
-    let extra = pairs.iter().filter(|p| p.is_none()).count();
-    for (k, p) in pairs.iter_mut().enumerate() {
-        if p.is_none() {
-            let _ = k;
-            *p = Some(next_slot as u32);
-            next_slot += 1;
+    let n_invalid = pairs.iter().filter(|p| p.is_none()).count();
+    let (extra, planar_slots) = if invalid_slots == "per-pair" {
+        for p in pairs.iter_mut() {
+            if p.is_none() {
+                *p = Some(next_slot as u32);
+                next_slot += 1;
+            }
         }
+        (n_invalid, n_invalid)
+    } else {
+        let shared = next_slot as u32;
+        for p in pairs.iter_mut() {
+            if p.is_none() { *p = Some(shared) }
+        }
+        let extra = usize::from(n_invalid > 0);
+        next_slot += extra;
+        (extra, extra)
+    };
+    if n_invalid > 0 {
+        println!("  无效对 {n_invalid} 个 → {} 槽位（`--invalid-slots {invalid_slots}`）",
+                 if extra == 0 { 0 } else { extra });
     }
-    let planar_slots = extra;
-    // 扩展每个模态的向量
+    // 扩展每个模态的向量（`per-pair` 沿用旧口径：填该模态均值）
     if extra > 0 {
         for m in all_modes.iter_mut() {
-            let ml = m.left.iter().sum::<f64>() / m.left.len().max(1) as f64;
-            let mr = m.right.iter().sum::<f64>() / m.right.len().max(1) as f64;
+            let (ml, mr) = if invalid_slots == "per-pair" {
+                (m.left.iter().sum::<f64>() / m.left.len().max(1) as f64,
+                 m.right.iter().sum::<f64>() / m.right.len().max(1) as f64)
+            } else {
+                (0.0, 0.0)   // 无效对不贡献能量
+            };
             m.left.extend(std::iter::repeat(ml).take(extra));
             m.right.extend(std::iter::repeat(mr).take(extra));
         }
