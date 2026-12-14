@@ -346,6 +346,13 @@ pub fn load_mesh_for_preflight(path: &Path) -> rart_core::Result<rart_core::Mesh
 }
 
 fn load_raves_obj(path: &Path) -> rart_core::Result<rart_core::Mesh> {
+    load_raves_obj_inner(path, None)
+}
+
+/// `materials = Some(..)` ⇒ 材质下标按 CSV 键序；`None` ⇒ 退回"OBJ 出现名排序"（仅 preflight）。
+fn load_raves_obj_inner(
+    path: &Path, materials: Option<&rart_core::bundle::Materials>,
+) -> rart_core::Result<rart_core::Mesh> {
     // raves 的 OBJ 与普通 OBJ 的差别：`usemtl Patch_N_Mat_X`
     // ⇒ patch id 从名字里取，不从出现顺序取
     let txt = std::fs::read_to_string(path)
@@ -407,17 +414,44 @@ fn load_raves_obj(path: &Path) -> rart_core::Result<rart_core::Mesh> {
             _ => {}
         }
     }
-    // ── 把「出现序」的 material_id 重映射成「字典序」（= `BTreeMap` 的迭代序）──
-    let mut sorted: Vec<&String> = mat_names.keys().collect();
-    sorted.sort();
-    let rank: std::collections::BTreeMap<&String, u32> =
-        sorted.iter().enumerate().map(|(i, n)| (*n, i as u32)).collect();
-    for mid in mesh.material_ids.iter_mut() {
-        let name = mat_names.iter().find(|(_, &v)| v == *mid).map(|(k, _)| k);
-        if let Some(nm) = name { *mid = rank[nm] }
+    // ── 把「出现序」的 material_id 重映射成「**CSV 键序**」──
+    //
+    // ⚠️⚠️ `[S0-B / REV-F4]` 旧实现按"**本 OBJ 出现过的材质名**"排序（`mat_names.keys()`），
+    // 而 ART 积分按 **`materials.csv` 全表**的 BTreeMap 键序取 α/s。
+    // 两者只在"CSV 恰好只含 OBJ 用到的材质"时一致；用公共建材库时**全部静默错配**。
+    // 现在优先按传入的 `materials` 定序（缺材质报错）；没有 `materials` 时退回旧序
+    // （只用于 preflight 这类不碰 α/s 的场景）。
+    let names_in_occ: Vec<String> = (0..mat_names.len())
+        .map(|i| mat_names.iter().find(|(_, &v)| v == i as u32).map(|(k, _)| k.clone())
+            .unwrap_or_default())
+        .collect();
+    match materials {
+        Some(mats) => {
+            let remap = rart_core::art::kernel::material_ids_in_csv_order(&names_in_occ, mats)
+                .map_err(|e| format!("材质映射失败（{}）：{e}", path.display()))?;
+            for mid in mesh.material_ids.iter_mut() { *mid = remap[*mid as usize] }
+        }
+        None => {
+            let mut sorted: Vec<&String> = mat_names.keys().collect();
+            sorted.sort();
+            let rank: std::collections::BTreeMap<&String, u32> =
+                sorted.iter().enumerate().map(|(i, n)| (*n, i as u32)).collect();
+            for mid in mesh.material_ids.iter_mut() {
+                *mid = rank[&names_in_occ[*mid as usize]]
+            }
+        }
     }
     mesh.validate()?;
     Ok(mesh)
+}
+
+/// 同 [`load_raves_obj`]，但**按给定的 `materials` 定序**（生产路径必须用这个）。
+///
+/// 缺材质时返回 `Err`，而不是把该面静默当成 α=0。
+pub fn load_raves_obj_bound(
+    path: &Path, materials: &rart_core::bundle::Materials,
+) -> rart_core::Result<rart_core::Mesh> {
+    load_raves_obj_inner(path, Some(materials))
 }
 
 fn load_raves_materials(path: &Path) -> rart_core::Result<rart_core::bundle::Materials> {
@@ -852,8 +886,9 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
     println!("  路径数 {n_paths}，整数延迟 Σm = {}", delays.iter().sum::<u32>());
 
     // 材质与几何（产物需要）
-    let mesh = load_raves_obj(&dir.join("mesh.obj"))?;
+    // `[S0-B / REV-F4]` 先读材质，再按 **CSV 键序**绑定 mesh.material_ids
     let materials = load_raves_materials(&dir.join("materials.csv"))?;
+    let mesh = load_raves_obj_bound(&dir.join("mesh.obj"), &materials)?;
 
     let mut all_modes = Vec::new();
     let mut first = true;
@@ -1092,16 +1127,11 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     // 每个 patch 都拿到错的 α/s ⇒ 端到端 T60 差 35~38%，
     // band 核在少数行出现 1.5~2.0 倍的整体偏差
     // （正是 wood 的 s=0.1 与另一个材质相差 2 倍的地方）。
-    let mut sorted_mats: Vec<&String> = mnames.keys().collect();
-    sorted_mats.sort();
-    let rank: std::collections::BTreeMap<&String, u32> =
-        sorted_mats.iter().enumerate().map(|(i, n)| (*n, i as u32)).collect();
-    for mid in material_ids.iter_mut() {
-        if let Some(nm) = mnames.iter().find(|(_, &v)| v == *mid).map(|(k, _)| k) {
-            *mid = rank[nm];
-        }
-    }
-    let mesh = rart_core::Mesh { vertices, triangles, patch_ids, material_ids };
+    // ⚠️⚠️ `[S0-B / REV-F4]` 材质下标必须与 `materials.csv` 的 **BTreeMap 键序**一致，
+    // 而 ART 积分（`kernel.rs` 的 `build_band_kernels_at`）正是按那个序取 α/s。
+    // 旧实现按"本 OBJ 出现过的材质名"排序 ⇒ **CSV 含多余材质时全部静默错配**。
+    // 现在延后到 materials load 之后重映射（见下方 `rebind`），并缺材质直接报错。
+    let mut mesh = rart_core::Mesh { vertices, triangles, patch_ids, material_ids };
     mesh.validate()?;
     println!("=== 自研 ART ===");
     println!("  几何 {} 三角形  {} patch  面积 {:.2} m²",
@@ -1112,6 +1142,19 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
                            inward.inward, inward.outward));
     }
     let materials = load_raves_materials(Path::new(mat_path))?;
+    // `[S0-B / REV-F4]` 把"OBJ 出现序 id"重映射成"**CSV 键序** id"；缺材质 ⇒ 报错退出
+    {
+        let name_of_occ: std::collections::BTreeMap<u32, String> =
+            mnames.iter().map(|(k, &v)| (v, k.clone())).collect();
+        let local: Vec<String> = (0..name_of_occ.len())
+            .map(|i| name_of_occ.get(&(i as u32)).cloned().unwrap_or_default())
+            .collect();
+        let remap = rart_core::art::kernel::material_ids_in_csv_order(&local, &materials)
+            .map_err(|e| format!("材质映射失败：{e}"))?;
+        for mid in mesh.material_ids.iter_mut() {
+            *mid = remap[*mid as usize];
+        }
+    }
     if let Some(sv) = sweep_s {
         return cmd_art_sweep(&mesh, &materials, Path::new(out), mesh_path, mat_path,
                              points, rays, &sv);
@@ -1307,9 +1350,9 @@ fn cmd_integrate(args: &[String]) -> rart_core::Result<()> {
     let points: f64 = arg_value(args, "--points").and_then(|v| v.parse().ok()).unwrap_or(30.0);
     let rays: u32 = arg_value(args, "--rays").and_then(|v| v.parse().ok()).unwrap_or(1000);
 
-    // 读 raves 的 mesh.obj
-    let mesh = load_raves_obj(&dir.join("mesh.obj"))?;
+    // 读 raves 的 mesh.obj（按 CSV 键序绑定材质）
     let materials = load_raves_materials(&dir.join("materials.csv"))?;
+    let mesh = load_raves_obj_bound(&dir.join("mesh.obj"), &materials)?;
     println!("=== ART 积分：{} ===", dir.display());
     println!("  几何 {} 三角形  {} patch  面积 {:.2} m²",
              mesh.num_triangles(), mesh.num_patches(), mesh.surface_area());
