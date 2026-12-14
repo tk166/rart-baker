@@ -237,6 +237,10 @@ pub struct T60Row {
     pub t60_eyring: f64,
     /// 相对 Eyring 的偏差（%）；`ART 的扩散场极限 = Eyring`，所以拿 Eyring 当参照
     pub err_vs_eyring_pct: f64,
+    /// 该行 `t60_modal` 实际用的汇总口径（`edc` / `slowest-pole` / `harmonic-mean`）。
+    ///
+    /// ⚠️ `[S0-C / C-L1]` 报告里**不许**出现没有口径标签的 T60。
+    pub method: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -448,15 +452,34 @@ pub fn t60_vs_analytic(b: &Bundle) -> Vec<T60Row> {
 pub fn t60_vs_analytic_with(
     b: &Bundle, air_params: rart_core::phys::air::AirParams,
 ) -> Vec<T60Row> {
+    t60_vs_analytic_full(b, air_params, rart_core::Convention::default(), None)
+}
+
+/// 最新入口：显式给定**口径**与 **EDC 回调**。
+pub fn t60_vs_analytic_full(
+    b: &Bundle, air_params: rart_core::phys::air::AirParams,
+    convention: rart_core::Convention,
+    edc_fn: Option<&dyn Fn(usize) -> Option<rart_core::modart::edc::EdcResult>>,
+) -> Vec<T60Row> {
     use rart_core::room::absorption::N_BANDS;
     let alpha = mean_alpha(b);
     let v = b.topology.volume_m3;
     let s = b.topology.surface_m2;
     let pairs: Vec<(usize, f64)> = b.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect();
-    // ⚠️ `[实测]` 用**调和平均**（`t_pole`）会低估到 −82%：一个带里多数模态很短（0.07~0.09 s），
-    // 调和平均被它们主导；而房间能听到的衰减由**最慢模态**决定 ⇒ 用 `t_slow`。
-    // 鞋盒实测：调和平均 0.088 s（−82%）、最慢 0.444 s（vs Eyring 0.504 ⇒ −12%）✓
-    let (_, t_modal, _) = rart_core::render::late::pole_t60_bands(&pairs, N_BANDS);
+    // ⚠️⚠️ `[S0-C / C-L1 修，2026-12-14]` 这里的口径**必须**与 `report.rs` / `rart-spatial` 一致。
+    //
+    // 旧代码用 `t_slow`（最慢极点），理由写在下面这段历史注释里；但 `report.rs`
+    // 同期用的是**调和平均**、`rart-spatial` 的晚期尾也是调和平均 ⇒ **同一份产物三个数**。
+    //
+    // 现在统一由 [`rart_core::Convention`] 决定（默认 ISO ⇒ `Edc`）；没有 EDC 数据时
+    // 降级为 `SlowestPole` 并在 `T60Row` 里照实标注。
+    // 历史注释保留（它记录了"为什么不能用调和平均"）：
+    //   用调和平均会低估到 −82%（一个带里多数模态很短 0.07~0.09 s，调和平均被它们主导），
+    //   而房间能听到的衰减由最慢模态决定。鞋盒实测：调和平均 0.088 s（−82%）、
+    //   最慢 0.444 s（vs Eyring 0.504 ⇒ −12%）。
+    let summary = rart_core::late::band_t60_summary(
+        &pairs, convention.t60_summary(), edc_fn);
+    let t_modal: [f64; N_BANDS] = std::array::from_fn(|i| summary[i].t60);
     let centers: Vec<f64> = if b.materials.band_centers_hz.is_empty() {
         vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
     } else { b.materials.band_centers_hz.clone() };
@@ -484,6 +507,7 @@ pub fn t60_vs_analytic_with(
             t60_modal: tm,
             t60_sabine: t_sab,
             t60_eyring: t_eyr,
+            method: summary[band].method.name().to_string(),
             err_vs_eyring_pct: if t_eyr.is_finite() && t_eyr > 0.0 && tm.is_finite() {
                 (tm - t_eyr) / t_eyr * 100.0
             } else { f64::NAN },

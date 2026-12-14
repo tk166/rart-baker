@@ -84,16 +84,50 @@ impl BakeReport {
     }
 
     /// 从产物的极点汇总（只有 T60；用于"产物自检"而不必重跑仿真）。
+    ///
+    /// ⚠️ `[S0-C / C-L1 修，2026-12-14]` **旧实现用的是等权调和平均**，
+    /// 它**在任何场景都错 60–70 %**（CR2：0.543 s vs 官方 1.345 s）。
+    /// 而 `PLAN22 §12.1` 曾把它当"W6 的全部"，理由写在 `pipeline.rs` 的注释里
+    /// （"调和平均低估 −82 % ⇒ 用最慢"）——但 `report.rs` 从来没改成最慢。
+    ///
+    /// 现在口径由 [`Convention`] 显式决定（默认 **ISO ⇒ EDC**），
+    /// 并把 `method` 写进报告，**不许再出现"没有口径标签的 T60"**。
     pub fn from_poles(modes: &[rart_core::bundle::Mode], centers_hz: &[f64]) -> Self {
+        Self::from_poles_with(modes, centers_hz, rart_core::Convention::default(), None)
+    }
+
+    /// 带显式口径 + EDC 回调的版本。
+    ///
+    /// `edc_fn(band)` 给出该带的 `EdcResult`（由 `modart::edc` 递推得到）；
+    /// 传 `None` 时 `Edc` 口径会**降级为 `SlowestPole` 并在 `method` 里照实标注**。
+    pub fn from_poles_with(
+        modes: &[rart_core::bundle::Mode],
+        centers_hz: &[f64],
+        conv: rart_core::Convention,
+        edc_fn: Option<&dyn Fn(usize) -> Option<rart_core::modart::edc::EdcResult>>,
+    ) -> Self {
         let pairs: Vec<(usize, f64)> = modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect();
-        let (t_pole, _t_slow, count) = rart_core::late::pole_t60_bands(&pairs, centers_hz.len());
+        let summary = rart_core::late::band_t60_summary(&pairs, conv.t60_summary(), edc_fn);
         let bands = centers_hz.iter().enumerate().map(|(b, &fc)| BandMetric {
             band_hz: fc,
-            t30_s: t_pole[b],
+            t30_s: summary[b].t60,
             edt_s: f64::NAN, c50_db: f64::NAN, c80_db: f64::NAN, d50: f64::NAN, ts_ms: f64::NAN,
         }).collect::<Vec<_>>();
-        Self { source: Source::Poles, fs: f64::NAN, bands,
-               note: format!("仅 T30 近似（逐带按 1/T30 平均，**未按 ISO 的 EDC 反向积分**）；各带极点个数 {:?}",
-                             count.iter().take(centers_hz.len()).collect::<Vec<_>>()) }
+        // 实际用到的方法（可能因缺 EDC 而降级）取多数带的结果，并逐带写清
+        let used: Vec<&str> = summary.iter().take(centers_hz.len()).map(|s| s.method.name()).collect();
+        let acceptable = summary.iter().take(centers_hz.len()).all(|s| s.acceptable());
+        let count: Vec<usize> = summary.iter().take(centers_hz.len()).map(|s| s.count).collect();
+        Self {
+            source: Source::Poles, fs: f64::NAN, bands,
+            note: format!(
+                "口径 {}（逐带 {:?}）；各带极点个数 {:?}；{}",
+                conv, used, count,
+                if acceptable {
+                    "可用".to_string()
+                } else {
+                    "⛔ 该方法不与 ISO 3382-1 同口径，**不可用于验收**".to_string()
+                }
+            ),
+        }
     }
 }

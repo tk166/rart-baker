@@ -2081,8 +2081,15 @@ fn cmd_latet60(args: &[String]) -> rart_core::Result<()> {
         let band = m["band"].as_u64().unwrap_or(1) as usize;
         if let Some(t) = m["t60"].as_f64() { modes.push((band.saturating_sub(1), t)) }
     }
-    let (t_pole, t_slow, n) = rart_core::late::pole_t60_bands(&modes, 6);
+    // `[C-L1]` 生产口径由 `Convention` 决定（默认 ISO ⇒ EDC）；另两列只作**诊断对照**
+    let summary = rart_core::late::band_t60_summary(
+        &modes, rart_core::Convention::default().t60_summary(), None);
+    let used: Vec<&str> = summary.iter().map(|s| s.method.name()).collect();
+    let acceptable = summary.iter().all(|s| s.acceptable());
+    let (t_diag_harm, t_diag_slow, n) = rart_core::late::pole_t60_bands(&modes, 6);
     let bands = [125.0f64, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+    let t_pole: [f64; 6] = std::array::from_fn(|i| summary[i].t60);
+    let t_slow = t_diag_slow;
     let mut rows: Vec<(usize, f64, f64, f64, usize)> = Vec::new();
 
     if let (Some(mesh), Some(csv)) = (arg_value(args, "--mesh"), arg_value(args, "--materials")) {
@@ -2120,6 +2127,7 @@ fn cmd_latet60(args: &[String]) -> rart_core::Result<()> {
             }
             rart_core::absorption::Absorber::new(names.clone(), rows)
         }, 343.0);
+        let t_pole: [f64; 6] = std::array::from_fn(|i| summary[i].t60);
         let tail = rart_core::late::LateTail::build(&late, t_pole, &bands);
         println!("\n{:>8}{:>14}{:>12}{:>10}{:>10}", "带(Hz)", "电平 |P|²(dB)", "T60(s)", "τ(s)", "来源");
         for b in 0..6 {
@@ -2137,12 +2145,15 @@ fn cmd_latet60(args: &[String]) -> rart_core::Result<()> {
     }
 
     println!("
-{:>8}{:>7}{:>12}{:>12}{:>12}{:>10}", "带(Hz)", "模态", "极点T60(能均)", "极点T60(最慢)", "Sabine T60", "差");
+{:>8}{:>7}{:>14}{:>12}{:>12}{:>10}", "带(Hz)", "模态", "生产口径", "诊断:调和", "诊断:最慢", "Sabine");
+    println!("  口径：{}（{}）", used.join(","),
+             if acceptable { "可用" } else { "⛔ 不与 ISO 同口径，不可用于验收" });
     for &(b, tp, ts, slow, cnt) in &rows {
-        let d = if tp.is_finite() && ts.is_finite() { format!("{:+.1}%", (tp - ts) / ts * 100.0) } else { "—".into() };
-        println!("{:>8.0}{:>7}{:>12.3}{:>12.3}{:>12.3}{:>10}", bands[b], cnt,
-                 if tp.is_finite() { tp } else { f64::NAN }, slow,
-                 if ts.is_finite() { ts } else { f64::NAN }, d);
+        println!("{:>8.0}{:>7}{:>14.3}{:>12.3}{:>12.3}{:>10.3}", bands[b], cnt,
+                 if tp.is_finite() { tp } else { f64::NAN },
+                 if t_diag_harm[b].is_finite() { t_diag_harm[b] } else { f64::NAN },
+                 if t_diag_slow[b].is_finite() { t_diag_slow[b] } else { f64::NAN },
+                 if ts.is_finite() { ts } else { f64::NAN });
     }
     Ok(())
 }
