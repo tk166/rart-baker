@@ -852,6 +852,14 @@ fn read_modart_t60(p: &Path) -> rart_core::Result<std::collections::BTreeMap<usi
 
 
 // ═══════════════════════════════════════════════════════════════════════════
+/// 三位小数，NaN 打 `—`。
+///
+/// `[为什么需要]` `{:.3f}` 只能用在 `println!` 的隐式格式化里；`{}` + 已格式化的字符串
+/// 必须自己转。直接用 `{:.3f}` 配 `{}` 会报 `unknown format trait `f``。
+fn fmt3(x: f64) -> String {
+    if x.is_finite() { format!("{:.3}", x) } else { "—".into() }
+}
+
 // `[S1-B]` 单一模态分解步骤（`modart` 与 `bake` 共用，消除 `REV-F4` 双跑）
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1397,6 +1405,12 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     println!("  积分完成 {:?}：{} 个 patch，{} 条可见路径",
              t.elapsed(), model.num_patches, model.num_paths);
     println!("  列和归一化最大偏差 {:.2e}", model.column_sum_max_dev);
+    // `[EVAL18 §4quinquies]` MFP 的两种可见性口径。两者差异大 ⇒ 采样太稀（见 kernel.rs 的注释）。
+    println!("  平均自由程（MFP）交集口径 {} m / 并集口径 {} m{}",
+             fmt3(model.mfp_intersect), fmt3(model.mfp_union),
+             if model.mfp_union.is_finite() && model.mfp_intersect.is_finite()
+                && (model.mfp_intersect / model.mfp_union - 1.0).abs() > 0.05
+             { "  ⚠️ 两者差 >5 % ⇒ 采样偏稀，T 会偏长" } else { "" });
 
     // ── 写成 raves 的目录格式 ──
     let dir = Path::new(out);
