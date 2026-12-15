@@ -1272,6 +1272,8 @@ fn load_raves_path_indexing_lenient(path: &Path, num_paths: usize)
 ///
 /// 产物写成 raves 的目录格式，这样可以直接喂 `sabake from-raves`
 /// 或 `sabake modart` —— 也就是**整条链路不依赖 raves**。
+use rart_core::art::kernel::ArtOpts;
+
 fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     let mesh_path = args.get(1).ok_or("art 需要 <mesh.obj>")?;
     let mat_path = arg_value(args, "--materials").ok_or("art 需要 --materials <materials.csv>")?;
@@ -1392,10 +1394,37 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
              style.name(), std::env::var("SACORE_SAMPLER").ok());
     println!("  采样 {points} 点/m²  {rays} 射线/半球（投两束），共面跳过 {:?}", skip_mode);
 
+    // `[PLAN22_4 的 I4]` 三个原本隐式的环境变量（`RART_VISIBILITY` /
+    // `RART_FILL_EMPTY_DIFFUSE` / `RART_DUMP_RAYS`）现在**显式**从 CLI 解析，
+    // 核心库不再读环境变量。
+    // ⚠️ 为不打断已有脚本，`--visibility` 等参数缺省时**仍回落到同名环境变量**
+    // （只在这一层；核心库侧是纯显式字段）。迁移完成后可删掉回落。
+    let art_opts = ArtOpts {
+        visibility: match arg_value(args, "--visibility")
+            .map(str::to_string)
+            .or_else(|| std::env::var("RART_VISIBILITY").ok())
+        {
+            Some(v) => rart_core::art::kernel::Visibility::parse(&v)
+                .ok_or_else(|| format!("未知 --visibility {v}（可选 intersect / union）"))?,
+            None => Default::default(),
+        },
+        fill_empty_diffuse: args.iter().any(|a| a == "--fill-empty-diffuse")
+            || std::env::var("RART_FILL_EMPTY_DIFFUSE").map(|v| v == "1" || v == "true")
+                .unwrap_or(false),
+        dump_rays: arg_value(args, "--dump-rays").and_then(|v| v.parse().ok())
+            .or_else(|| std::env::var("RART_DUMP_RAYS").ok().and_then(|v| v.parse().ok())),
+    };
+    if art_opts.visibility != Default::default() || art_opts.fill_empty_diffuse
+        || art_opts.dump_rays.is_some()
+    {
+        println!("  ART 选项：visibility={} fill_empty_diffuse={} dump_rays={:?}",
+                 art_opts.visibility.name(), art_opts.fill_empty_diffuse, art_opts.dump_rays);
+    }
+
     let t = std::time::Instant::now();
-    let model = rart_core::art::full_integrate::integrate_full_at_skip(
+    let model = rart_core::art::full_integrate::integrate_full_opts(
         style, &mesh, &materials, points, rays, humidity, temperature, 100.0, air_at,
-        skip_mode)?;
+        skip_mode, &art_opts)?;
     println!("  空气吸收: {humidity:.1}%RH / {temperature:.1}°C, 取值 {}",
              if air_at == 1.0 { "fc（中心）".to_string() }
              else { format!("fc/√2={:.0} Hz 基准（下边界）", air_at) });
