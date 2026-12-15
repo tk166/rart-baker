@@ -843,8 +843,12 @@ fn cmd_build(args: &[String]) -> i32 {
     let _ = worst_tilt;
     println!("用时 {:.1} s", t0.elapsed().as_secs_f64());
     // 报告落盘
-    let rep = rart_baker::BakeReport::from_poles(&o.bundle.poles.modes,
-        &o.bundle.materials.band_centers_hz.clone());
+    // ⚠️ `[2026-12-15 修，`PLAN22_4` 的 I2]` 这里原来是 `from_poles(...)`，
+    // 而 `S1-B` 只把 `cmd_report` 改成了 `from_bundle` ⇒ **`build` 写出的
+    // `report.json` 仍然丢失产物自带的 EDC `band_summary`**（退回最慢极点口径）。
+    // 同一份产物经 `build` 与 `report` 两条路得到**不同口径的 T30**，正是
+    // `PLAN22 §14.2`「同一份产物三个数」的复发入口。
+    let rep = rart_baker::BakeReport::from_bundle(&o.bundle);
     if let Ok(j) = serde_json::to_string_pretty(&rep) {
         let _ = std::fs::write(out_path.join("report.json"), j);
     }
@@ -906,8 +910,15 @@ fn cmd_report(args: &[String]) -> i32 {
     println!("{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}",
              "band", "T30 s", "EDT s", "C50 dB", "C80 dB", "D50", "ts ms");
     for m in &rep.bands {
-        println!("{:>8.0}{:>10.3}{:>10.3}{:>10.1}{:>10.1}{:>10.3}{:>10.1}",
-                 m.band_hz, m.t30_s, m.edt_s, m.c50_db, m.c80_db, m.d50, m.ts_ms);
+        // 缺失值打 `—`（`Option` 而不是 `NaN`，见 `report.rs` 的 I3 注释）
+        let f = |x: Option<f64>, w: usize, p: usize| -> String {
+            match x { Some(v) => format!("{v:>w$.p$}"), None => format!("{:>w$}", "—") }
+        };
+        println!("{:>8.0}{}{}{}{}{}{}",
+                 m.band_hz,
+                 f(m.t30_s, 10, 3), f(m.edt_s, 10, 3),
+                 f(m.c50_db, 10, 1), f(m.c80_db, 10, 1),
+                 f(m.d50, 10, 3), f(m.ts_ms, 10, 1));
     }
     println!("\n口径: {}", rep.note);
     match serde_json::to_string_pretty(&rep) {

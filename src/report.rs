@@ -16,15 +16,35 @@
 use serde::{Deserialize, Serialize};
 
 /// 单个频段的指标。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// # 为什么缺失值用 `Option` 而不是 `NaN`（`PLAN22_4` 的 I3）
+///
+/// 旧实现用 `f64::NAN` 表示"没有这个指标"，`serde_json` 会把它写成 `null`；
+/// 而 `null` **读回时会失败**（`f64` 不接受 `null`）⇒ `report.json` 写完就读不回来，
+/// 任何"读产物 → 再分析"的流程都被静默打断。
+///
+/// 现在：缺失 = `None`（JSON 里是 `null`，读回也是 `None`），present = `Some(v)`。
+/// `#[serde(default)]` 保证**旧版 `null` 报告也能读进来**（读成 `None`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BandMetric {
     pub band_hz: f64,
-    pub t30_s: f64,
-    pub edt_s: f64,
-    pub c50_db: f64,
-    pub c80_db: f64,
-    pub d50: f64,
-    pub ts_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t30_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edt_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c50_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c80_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<f64>,
+}
+
+/// `f64` → `Option<f64>`：`NaN`/`inf` 都算缺失（JSON 无法表达它们）。
+fn fin(x: f64) -> Option<f64> {
+    if x.is_finite() { Some(x) } else { None }
 }
 
 /// 报告来源（可复现性：同一个数字，来自 IR 还是极点，含义不同）。
@@ -42,7 +62,9 @@ pub enum Source {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BakeReport {
     pub source: Source,
-    pub fs: f64,
+    /// 采样率；`None` = 该报告不是从 IR 算的（极点路径）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs: Option<f64>,
     pub bands: Vec<BandMetric>,
     /// 口径说明，跟着报告走（防止脱离文档后数字被误读）
     pub note: String,
@@ -71,15 +93,15 @@ impl BakeReport {
                 // ⚠️ `t30()` 返回的**已经是 60 dB 外推值**（`metrics::t_from_edc` 里是 `60·Δt/span`）。
                 // `[踩过]` 第一版在这里又乘了 2，报告直接偏大一倍（注入 0.30 s 量出 0.603 s）——
                 // 这正是"口径没写清"的典型：函数名叫 `t30`，返回的却是 T60。
-                t30_s: if t30.is_finite() { t30 } else { f64::NAN },
-                edt_s: m::edt(&xf, fs),
-                c50_db: m::c50(&x, fs),
-                c80_db: m::c80(&x, fs),
-                d50: m::d50(&x, fs),
-                ts_ms: m::centre_time(&x, fs) * 1e3,
+                t30_s: fin(t30),
+                edt_s: fin(m::edt(&xf, fs)),
+                c50_db: fin(m::c50(&x, fs)),
+                c80_db: fin(m::c80(&x, fs)),
+                d50: fin(m::d50(&x, fs)),
+                ts_ms: fin(m::centre_time(&x, fs) * 1e3),
             });
         }
-        Self { source: Source::Ir, fs, bands,
+        Self { source: Source::Ir, fs: fin(fs), bands,
                note: "t30 = metrics::t30()，即 ISO 3382-1 的 T30（−5…−35 dB 段斜率按 60 dB 外推，已含外推，勿再 ×2）；逐带计算（对该带滤波后的 IR）。⛔ ISO 3382-1 无 T60 参数".into() }
     }
 
@@ -117,9 +139,9 @@ impl BakeReport {
             let s = b.poles.band_summary.get(i);
             BandMetric {
                 band_hz: fc,
-                t30_s: s.and_then(|s| s.t30_s).unwrap_or(f64::NAN),
-                edt_s: s.and_then(|s| s.edt_s).unwrap_or(f64::NAN),
-                c50_db: f64::NAN, c80_db: f64::NAN, d50: f64::NAN, ts_ms: f64::NAN,
+                t30_s: s.and_then(|s| s.t30_s).and_then(fin),
+                edt_s: s.and_then(|s| s.edt_s).and_then(fin),
+                c50_db: None, c80_db: None, d50: None, ts_ms: None,
             }
         }).collect::<Vec<_>>();
         let methods: Vec<&str> = b.poles.band_summary.iter().map(|s| s.method.as_str()).collect();
@@ -132,7 +154,7 @@ impl BakeReport {
             rart_core::T60Summary::parse(m).map(|t| t.is_acceptable_for_verification()).unwrap_or(false)
         });
         Self {
-            source: Source::Poles, fs: f64::NAN, bands,
+            source: Source::Poles, fs: None, bands,
             note: format!(
                 "口径 {}（逐带 {:?}）；{}；记录不足的带 {:?}（`H6` 闸）",
                 conv, methods,
@@ -156,15 +178,15 @@ impl BakeReport {
         let summary = rart_core::late::band_t60_summary(&pairs, conv.t60_summary(), edc_fn);
         let bands = centers_hz.iter().enumerate().map(|(b, &fc)| BandMetric {
             band_hz: fc,
-            t30_s: summary[b].t60,
-            edt_s: f64::NAN, c50_db: f64::NAN, c80_db: f64::NAN, d50: f64::NAN, ts_ms: f64::NAN,
+            t30_s: fin(summary[b].t60),
+            edt_s: None, c50_db: None, c80_db: None, d50: None, ts_ms: None,
         }).collect::<Vec<_>>();
         // 实际用到的方法（可能因缺 EDC 而降级）取多数带的结果，并逐带写清
         let used: Vec<&str> = summary.iter().take(centers_hz.len()).map(|s| s.method.name()).collect();
         let acceptable = summary.iter().take(centers_hz.len()).all(|s| s.acceptable());
         let count: Vec<usize> = summary.iter().take(centers_hz.len()).map(|s| s.count).collect();
         Self {
-            source: Source::Poles, fs: f64::NAN, bands,
+            source: Source::Poles, fs: None, bands,
             note: format!(
                 "口径 {}（逐带 {:?}）；各带极点个数 {:?}；{}",
                 conv, used, count,
