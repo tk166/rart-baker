@@ -104,8 +104,8 @@ pub fn point_from_ir_bands(name: &str, ir: &[f64], fs: f64, band_list: &[f64], f
             g_db: 10.0 * energy(&xf).max(1e-30).log10(),
         }
     }).collect::<Vec<_>>();
-    // 归一到 63 Hz 带 ⇒ G_rel；标注见报告头
-    let g0 = bands[0].g_db;
+    // 归一到首带 ⇒ G_rel；标注见报告头（空 band_list 时不 panic）
+    let g0 = bands.first().map(|b| b.g_db).unwrap_or(0.0);
     let bands = bands.into_iter().map(|mut b| { b.g_db -= g0; b }).collect();
     PointParams { name: name.to_string(), bands }
 }
@@ -133,15 +133,17 @@ pub fn point_from_band_irs_with(name: &str, band_irs: &[Vec<f64>], fs: f64, band
     let onset = m::direct_onset(&sum, fs);
     let bands = band_list.iter().enumerate().map(|(i, &fc)| {
         let x = band_irs.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+        // 与 `point_from_ir_bands` 严格同口径：EDC 类用未截断信号，50/80 ms 窗口类对齐直达声起点 `onset`。
+        let tail = if onset < x.len() { &x[onset..] } else { &x[..0] };
         BandParams {
             band_hz: fc,
             t30_s: if x.is_empty() { f64::NAN } else { m::t30(x, fs) },
             t20_s: if x.is_empty() { f64::NAN } else { m::t20(x, fs) },
             edt_s: if x.is_empty() { f64::NAN } else { m::edt(x, fs) },
-            c50_db: if x.is_empty() { f64::NAN } else { m::c50(x, fs) },
-            c80_db: if x.is_empty() { f64::NAN } else { m::c80(x, fs) },
-            d50: if x.is_empty() { f64::NAN } else { m::d50(x, fs) },
-            ts_ms: if x.is_empty() { f64::NAN } else { m::centre_time(x, fs) * 1e3 },
+            c50_db: if tail.is_empty() { f64::NAN } else { m::c50(tail, fs) },
+            c80_db: if tail.is_empty() { f64::NAN } else { m::c80(tail, fs) },
+            d50: if tail.is_empty() { f64::NAN } else { m::d50(tail, fs) },
+            ts_ms: if tail.is_empty() { f64::NAN } else { m::centre_time(tail, fs) * 1e3 },
             g_db: if x.is_empty() { 0.0 } else { 10.0 * energy(x).max(1e-30).log10() },
         }
     }).collect();
@@ -154,7 +156,7 @@ fn energy(x: &[f64]) -> f64 { x.iter().map(|v| v * v).sum() }
 pub fn aggregate(points: &[PointParams]) -> Vec<BandStat> {
     let n = points.len();
     if n == 0 { return Vec::new() }
-    let nb = points[0].bands.len();
+    let nb = points.iter().map(|p| p.bands.len()).min().unwrap_or(0);
     (0..nb).map(|b| {
         let pick = |f: fn(&BandParams) -> f64| -> Vec<f64> {
             points.iter().map(|p| f(&p.bands[b])).collect()
@@ -181,4 +183,53 @@ pub fn aggregate(points: &[PointParams]) -> Vec<BandStat> {
         fill!(t30_s, t20_s, edt_s, c50_db, c80_db, d50, ts_ms, g_db);
         BandStat { band_hz: points[0].bands[b].band_hz, mean, std, n }
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **Phase A 门禁 (`B-P0-2`)**：带 50 ms 前导静音的逐带 IR，`point_from_band_irs_with`
+    /// 必须按 `onset` 对齐直达声起点再算 `C50`/`C80`/`D50`/`Ts`，结果必须与无前导静音版本一致。
+    #[test]
+    fn band_irs_leading_silence_invariance() {
+        let fs = 48000.0;
+        let lead = (0.050 * fs) as usize; // 50 ms 前导静音
+        let n = (0.500 * fs) as usize;
+
+        let mut base = vec![0.0f64; n];
+        base[0] = 1.0; // 直达声
+        base[(0.020 * fs) as usize] = 0.5; // +20 ms 早反射（在 50/80 ms 窗内）
+        base[(0.120 * fs) as usize] = 0.5; // +120 ms 晚反射（在 50/80 ms 窗外）
+
+        let mut shifted = vec![0.0f64; lead + n];
+        shifted[lead..].copy_from_slice(&base);
+
+        let bands = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+        let p0 = point_from_band_irs_with("zero", &vec![base; 6], fs, &bands);
+        let p1 = point_from_band_irs_with("lead50ms", &vec![shifted; 6], fs, &bands);
+
+        let b0 = &p0.bands[3];
+        let b1 = &p1.bands[3];
+        assert!(
+            (b0.c50_db - b1.c50_db).abs() < 0.05,
+            "C50 受前导静音污染：{:.3} vs {:.3} dB",
+            b0.c50_db, b1.c50_db
+        );
+        assert!(
+            (b0.c80_db - b1.c80_db).abs() < 0.05,
+            "C80 受前导静音污染：{:.3} vs {:.3} dB",
+            b0.c80_db, b1.c80_db
+        );
+        assert!(
+            (b0.d50 - b1.d50).abs() < 1e-3,
+            "D50 受前导静音污染：{:.4} vs {:.4}",
+            b0.d50, b1.d50
+        );
+        assert!(
+            (b0.ts_ms - b1.ts_ms).abs() < 1.0,
+            "Ts 受前导静音污染：{:.2} vs {:.2} ms",
+            b0.ts_ms, b1.ts_ms
+        );
+    }
 }

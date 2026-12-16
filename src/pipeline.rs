@@ -323,7 +323,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     if let Some(g) = verdict.errors().next() {
         return Err(BakerError::new(g.step, format!("门禁 `{}` 不通过：{}", g.check, g.detail)));
     }
-    let t60 = t60_vs_analytic(&bundle);
+    let t60 = t60_vs_analytic_with(&bundle, opts.air);
     let tilt = level_tilt(&bundle, opts.fs);
     Ok(BuildOutcome { bundle, verdict, t60, tilt, preflight: pf })
 }
@@ -361,7 +361,7 @@ fn run_cli(stage: Stage, args: &[String]) -> Result<(), BakerError> {
 }
 
 /// 逐带平均吸声系数（面积加权）。
-fn mean_alpha(b: &Bundle) -> [f64; rart_core::room::absorption::N_BANDS] {
+pub(crate) fn mean_alpha(b: &Bundle) -> [f64; rart_core::room::absorption::N_BANDS] {
     use rart_core::room::absorption::N_BANDS;
     let mut out = [0.0f64; N_BANDS];
     let names: Vec<String> = b.materials.materials.keys().cloned().collect();
@@ -421,24 +421,54 @@ pub fn t60_vs_analytic_full(
     let alpha = mean_alpha(b);
     let v = b.topology.volume_m3;
     let s = b.topology.surface_m2;
-    let pairs: Vec<(usize, f64)> = b.poles.modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect();
-    // ⚠️⚠️ `[S0-C / C-L1 修，2026-12-14]` 这里的口径**必须**与 `report.rs` / `rart-spatial` 一致。
-    //
-    // 旧代码用 `t_slow`（最慢极点），理由写在下面这段历史注释里；但 `report.rs`
-    // 同期用的是**调和平均**、`rart-spatial` 的晚期尾也是调和平均 ⇒ **同一份产物三个数**。
-    //
-    // 现在统一由 [`rart_core::Convention`] 决定（默认 ISO ⇒ `Edc`）；没有 EDC 数据时
-    // 降级为 `SlowestPole` 并在 `T60Row` 里照实标注。
-    // 历史注释保留（它记录了"为什么不能用调和平均"）：
-    //   用调和平均会低估到 −82%（一个带里多数模态很短 0.07~0.09 s，调和平均被它们主导），
-    //   而房间能听到的衰减由最慢模态决定。鞋盒实测：调和平均 0.088 s（−82%）、
-    //   最慢 0.444 s（vs Eyring 0.504 ⇒ −12%）。
-    let summary = rart_core::late::band_t60_summary(
-        &pairs, convention.t60_summary(), edc_fn);
-    let t_modal: [f64; N_BANDS] = std::array::from_fn(|i| summary[i].t60);
+    let pairs: Vec<(usize, f64)> = b
+        .poles
+        .modes
+        .iter()
+        .filter_map(|m| (m.band as usize).checked_sub(1).map(|bi| (bi, m.t60)))
+        .collect();
     let centers: Vec<f64> = if b.materials.band_centers_hz.is_empty() {
         vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
-    } else { b.materials.band_centers_hz.clone() };
+    } else {
+        b.materials.band_centers_hz.clone()
+    };
+    // ⚠️⚠️ `[S0-C / C-L1 / B-P0-1]` 优先复用产物内已烘焙的 `band_summary`（EDC 结果），
+    // 避免 `t60_vs_analytic_with` 传入 `edc_fn = None` 时静默退化为 `SlowestPole`；
+    // 当 `record_short == true` 时显式把 `t30` 置 `None`，遵守 H6 闸不放行不可信拟合。
+    let bundled_edc = |band: usize| -> Option<rart_core::modart::edc::EdcResult> {
+        if b.poles.band_summary.is_empty() {
+            return None;
+        }
+        let fc = centers.get(band).copied();
+        let entry = fc
+            .and_then(|f| {
+                b.poles
+                    .band_summary
+                    .iter()
+                    .find(|s| s.band_hz.is_finite() && (s.band_hz - f).abs() / f.max(1.0) < 0.05)
+            })
+            .or_else(|| b.poles.band_summary.get(band))?;
+        Some(rart_core::modart::edc::EdcResult {
+            energy: Vec::new(),
+            t20: if entry.record_short { None } else { entry.t20_s },
+            t30: if entry.record_short { None } else { entry.t30_s },
+            t30_rms_db: f64::NAN,
+            t30_samples: 0,
+            record_short: entry.record_short,
+            tail_db: entry.tail_db.unwrap_or(f64::NAN),
+        })
+    };
+    let auto_edc: Option<&dyn Fn(usize) -> Option<rart_core::modart::edc::EdcResult>> =
+        if edc_fn.is_some() {
+            edc_fn
+        } else if !b.poles.band_summary.is_empty() {
+            Some(&bundled_edc)
+        } else {
+            None
+        };
+    let summary = rart_core::late::band_t60_summary(
+        &pairs, convention.t60_summary(), auto_edc);
+    let t_modal: [f64; N_BANDS] = std::array::from_fn(|i| summary[i].t60);
 
     (0..N_BANDS).map(|band| {
         let a = alpha[band].clamp(1e-4, 0.9999);

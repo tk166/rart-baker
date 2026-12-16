@@ -200,8 +200,12 @@ pub fn trace(mesh: &MeshData, ab: &Absorber, src: [f64; 3], rcv: [f64; 3], opts:
     };
     let mut direct = [0.0f64; N_BANDS];
     if !blocked {
-        let w = a_det / (4.0 * std::f64::consts::PI * r0 * r0);
-        for b in 0..N_BANDS { direct[b] = w }
+        let r_eff = r0.max(opts.r_det);
+        let w = a_det / (4.0 * std::f64::consts::PI * r_eff * r_eff);
+        for b in 0..N_BANDS {
+            let air = opts.air_m.map(|mv| (-mv[b] * r0).exp()).unwrap_or(1.0);
+            direct[b] = w * air;
+        }
     }
 
     // ── 反射：从第一条线段**之后**开始累计（避免与解析直达重复）
@@ -315,11 +319,13 @@ pub fn params_from_hist(res: &RtResult, band: usize) -> crate::iso3382::BandPara
     let n = res.hist.len();
     let fs = 1.0 / res.dt;
     let mut x = vec![0.0f64; n];
-    for k in 0..n {
-        let e = res.hist[k][band].max(0.0);
-        x[k] = e.sqrt();                       // 能量 → 幅度（下游按 p² 积分）
+    if n > 0 {
+        // bin 0 同时包含直达与早反射能量：非相干能量相加后再开方，避免误用幅度相加引入 +3 dB 交叉项
+        x[0] = (res.hist[0][band].max(0.0) + res.direct[band].max(0.0)).sqrt();
+        for k in 1..n {
+            x[k] = res.hist[k][band].max(0.0).sqrt();
+        }
     }
-    x[0] += res.direct[band].max(0.0).sqrt();  // 直达放在 t=0
     let mut b = crate::iso3382::BandParams {
         band_hz: f64::NAN,
         t30_s: m::t30(&x, fs),
@@ -389,5 +395,29 @@ mod tests {
         assert!(p.t30_s.is_finite(), "射线没给出衰减（碰撞 {}）", r.bounces);
         let rel = (p.t30_s - eyring) / eyring;
         assert!(rel.abs() < 0.12, "T30 = {:.3} s 与 Eyring {:.3} s 相差 {:.1}%", p.t30_s, eyring, 100.0 * rel);
+    }
+
+    /// **Phase A 门禁 (`B-P0-3`)**：bin 0 同时含直达与早反射能量时，必须按能量相加（非幅度相加），
+    /// 否则总能量会凭空多出 `2√(E_d·E_h)`（等能量时偏 +3 dB）。
+    #[test]
+    fn bin0_sums_energy_not_amplitude() {
+        let mut hist = vec![[0.0f64; N_BANDS]; 100];
+        hist[0] = [1.0; N_BANDS];
+        let res = RtResult {
+            dt: 0.001,
+            hist,
+            t_direct: 0.01,
+            direct: [1.0; N_BANDS],
+            mean_free_path: 4.0,
+            rays_alive: 0,
+            bounces: 1,
+        };
+        let p = params_from_hist(&res, 0);
+        let expected_db = 10.0 * (2.0f64).log10(); // 3.010 dB，而非幅度相加的 6.021 dB
+        assert!(
+            (p.g_db - expected_db).abs() < 1e-6,
+            "bin 0 能量求和错误：实得 {:.3} dB，期望 {:.3} dB",
+            p.g_db, expected_db
+        );
     }
 }

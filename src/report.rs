@@ -174,11 +174,14 @@ impl BakeReport {
         conv: rart_core::Convention,
         edc_fn: Option<&dyn Fn(usize) -> Option<rart_core::modart::edc::EdcResult>>,
     ) -> Self {
-        let pairs: Vec<(usize, f64)> = modes.iter().map(|m| (m.band as usize - 1, m.t60)).collect();
+        let pairs: Vec<(usize, f64)> = modes
+            .iter()
+            .filter_map(|m| (m.band as usize).checked_sub(1).map(|bi| (bi, m.t60)))
+            .collect();
         let summary = rart_core::late::band_t60_summary(&pairs, conv.t60_summary(), edc_fn);
         let bands = centers_hz.iter().enumerate().map(|(b, &fc)| BandMetric {
             band_hz: fc,
-            t30_s: fin(summary[b].t60),
+            t30_s: summary.get(b).and_then(|s| fin(s.t60)),
             edt_s: None, c50_db: None, c80_db: None, d50: None, ts_ms: None,
         }).collect::<Vec<_>>();
         // 实际用到的方法（可能因缺 EDC 而降级）取多数带的结果，并逐带写清

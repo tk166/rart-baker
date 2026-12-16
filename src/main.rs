@@ -148,22 +148,35 @@ fn cmd_build(args: &[String]) -> i32 {
     for r in &o.tilt {
         println!("{:>8.0}{:>12.2}{:>12.2}{:>12.2}", r.band_hz, r.modal_db, r.diffuse_db, r.diff_db);
     }
-    let worst_t60 = o.t60.iter().filter_map(|r| r.err_vs_eyring_pct.is_finite().then_some(r.err_vs_eyring_pct.abs()))
-        .fold(0.0f64, f64::max);
+    let finite_t60: Vec<f64> = o
+        .t60
+        .iter()
+        .filter_map(|r| r.err_vs_eyring_pct.is_finite().then_some(r.err_vs_eyring_pct.abs()))
+        .collect();
     let worst_tilt = o.tilt.iter().skip(1).map(|r| r.diff_db.abs()).fold(0.0f64, f64::max);
-    println!("\nM2 门禁 ① T60 vs Eyring：最差 {worst_t60:.1}%（判据 <15%）{}",
-             if worst_t60 < 15.0 { " ✅" } else { " ❌" });
+    let (t60_ok, worst_t60) = if finite_t60.is_empty() {
+        println!("\nM2 门禁 ① T60 vs Eyring：全部频带均为 NaN / 无有效对比项 ❌");
+        (false, f64::NAN)
+    } else {
+        let w = finite_t60.into_iter().fold(0.0f64, f64::max);
+        let ok = w < 15.0;
+        println!(
+            "\nM2 门禁 ① T60 vs Eyring：最差 {w:.1}%（判据 <15%）{}",
+            if ok { " ✅" } else { " ❌" }
+        );
+        (ok, w)
+    };
     println!("M2 门禁 ② 电平口径：标准参数是 **G（相对自由场 10 m）**，见 rart-core/doc/EVAL01 §4.2");
     println!("   理由：RAC 吃同一份残差给出 +15 dB 上升倾斜，而这个派生公式给出 −7 dB 下降 ⇒ 公式错。");
     println!("   复现：`oracle/rac` 的 rac-levels <bundle>，再跑 rart-spatial 的 tests/level_probe.rs");
-    let _ = worst_tilt;
+    let _ = (worst_tilt, worst_t60);
     println!("用时 {:.1} s", t0.elapsed().as_secs_f64());
     // 报告落盘（使用统一 from_bundle 口径，见 PLAN22_4 I2）
     let rep = rart_baker::BakeReport::from_bundle(&o.bundle);
     if let Ok(j) = serde_json::to_string_pretty(&rep) {
         let _ = std::fs::write(out_path.join("report.json"), j);
     }
-    if worst_t60 > 15.0 { println!("❌ M2 门禁 ① 未过"); 1 } else { println!("✅ M2 门禁 ① 通过（② 为开放项）"); 0 }
+    if !t60_ok { println!("❌ M2 门禁 ① 未过"); 1 } else { println!("✅ M2 门禁 ① 通过（② 为开放项）"); 0 }
 }
 
 /// `rart-baker gate <bundle_dir>`：产物出库前的门禁。

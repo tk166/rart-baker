@@ -110,7 +110,8 @@ fn cmd_inspect(path: Option<&str>) -> rart_core::Result<()> {
              rart_core::prep::repair::count_duplicate_triangles(&mesh));
 
     // ⚠️ 法向朝外是最贵的错：ART 可见性单向，反了 T60 差 3300 倍
-    if !report.is_inward() {
+    let ok_inward = if n_comp > 1 { per.is_inward() } else { report.is_inward() };
+    if !ok_inward {
         println!("\n❌ **法向多数朝外** —— ART 会算出完全错误的结果（T60 可能差几千倍）");
         println!("   修法：sabake repair 会自动翻转，或手工修正网格绕序");
         return Err("法向朝外".into());
@@ -193,7 +194,7 @@ fn cmd_from_raves(args: &[String]) -> rart_core::Result<()> {
         nonmanifold_edges: rart_core::prep::repair::count_nonmanifold_edges(&mesh),
         degenerate_triangles: 0,
         surface_m2: mesh.surface_area(),
-        volume_m3: 0.0,
+        volume_m3: mesh.volume().abs(),
         normals_inward: mesh.check_normals_inward().is_inward(),
         mean_absorption: vec![],
     };
@@ -232,23 +233,39 @@ fn cmd_verify(path: Option<&str>) -> rart_core::Result<()> {
 
     let check = rart_core::verify::EyringCheck::default();
     let rpm = &b.manifest.recipe;
-    let (v, s) = match (rpm.volume_m3, rpm.surface_m2) {
-        (Some(v), Some(s)) if s > 0.0 && v > 0.0 => (v, s),
-        _ => {
-            println!("\n⚠️ 产物里没有可靠的 volume/surface（recipe 缺失）⇒ 跳过 Eyring 对拍");
-            return Ok(());
-        }
-    };
+    let v = rpm.volume_m3.filter(|&x| x > 0.0).unwrap_or(b.topology.volume_m3);
+    let s = rpm.surface_m2.filter(|&x| x > 0.0).unwrap_or(b.topology.surface_m2);
+    if !(v > 0.0 && s > 0.0) {
+        println!("\n⚠️ 产物里没有可靠的 volume/surface（recipe 与 topology 均缺失）⇒ 跳过 Eyring 对拍");
+        return Ok(());
+    }
 
-    // 每频段取最长 T60（主模态）
+    // 使用真实频带中心与面积加权吸声系数（禁止硬编码 0.05 / [1,2,3,...]）
+    let mean_alpha = crate::pipeline::mean_alpha(&b);
+    let centers: Vec<f64> = if b.materials.band_centers_hz.is_empty() {
+        vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
+    } else {
+        b.materials.band_centers_hz.clone()
+    };
     let mut by_band: std::collections::BTreeMap<u32, f64> = Default::default();
     for m in &b.poles.modes {
         let e = by_band.entry(m.band).or_insert(0.0);
         if m.t60 > *e { *e = m.t60 }
     }
-    let bands: Vec<f64> = by_band.keys().map(|&b| b as f64).collect();
-    let t60s: Vec<f64> = by_band.values().copied().collect();
-    let alpha: Vec<f64> = bands.iter().map(|_| 0.05).collect();
+    let mut bands = Vec::new();
+    let mut alpha = Vec::new();
+    let mut t60s = Vec::new();
+    for (&band_1based, &t60) in &by_band {
+        let Some(bi) = (band_1based as usize).checked_sub(1) else { continue };
+        let Some(&fc) = centers.get(bi) else { continue };
+        let a = mean_alpha.get(bi).copied().unwrap_or(0.05).clamp(1e-4, 0.9999);
+        bands.push(fc);
+        alpha.push(a);
+        t60s.push(t60);
+    }
+    if bands.is_empty() {
+        return Err("产物没有有效的频带模态数据".into());
+    }
     let errs = check.run(&bands, &alpha, &alpha, v, s, &t60s)?;
     println!();
     let mut all_pass = true;
@@ -390,24 +407,22 @@ fn load_raves_path_table(
         }
     }
 
-    // 给每个无效对分配一个追加的独立槽位
-    let mut next_slot = num_paths;
+    // 所有无效对共享 1 个零权重占位槽位（避免大场景 O(N²) 内存爆炸）
+    let extra = if n_invalid > 0 { 1usize } else { 0usize };
+    let dummy_slot = num_paths as u32;
     let mut pairs = vec![None; raw.len()];
     for k in 0..raw.len() {
         if invalid[k] {
-            pairs[k] = Some(next_slot as u32);
-            next_slot += 1;
+            pairs[k] = Some(dummy_slot);
         } else {
             pairs[k] = Some(raw[k] as u32 - 1); // 1 起 → 0 起
         }
     }
 
-    let extra = next_slot - num_paths;
-
     let num_valid_pairs = pairs.iter().flatten().count();
     let table = rart_core::bundle::PathTable {
         pairs,
-        num_slots: next_slot,
+        num_slots: num_paths + extra,
         num_valid_pairs,
         planar_slots: extra,
     };
@@ -1101,9 +1116,10 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
         _ => rart_core::art::full_integrate::SkipMode::PerPatch,
     };
     let air_at: f64 = match arg_value(args, "--air-at").as_deref() {
-        Some("center") => 1.0,
+        Some("lower") => std::f64::consts::SQRT_2,
         Some("upper") => 1.0 / std::f64::consts::SQRT_2,
-        _ => std::f64::consts::SQRT_2,
+        Some("center") | None => 1.0,
+        Some(other) => return Err(format!("未知 --air-at {other}（可选 center / lower / upper）")),
     };
     let sweep_s: Option<Vec<f64>> = arg_value(args, "--sweep-s")
         .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect());
@@ -1119,11 +1135,6 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
         return Err(format!("法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 会算错",
                            inward.inward, inward.outward));
     }
-    if let Some(sv) = sweep_s {
-        return cmd_art_sweep(&mesh, &materials, Path::new(out), mesh_path, mat_path,
-                             points, rays, &sv);
-    }
-    println!("  材质 {} 种  {} 频段", materials.materials.len(), materials.band_centers_hz.len());
     // 采样器：`--sampler raves|golden`，也可用环境变量 SACORE_SAMPLER
     let style = match arg_value(args, "--sampler") {
         Some("golden") => rart_core::art::sampler::SamplerStyle::GoldenSpiral,
@@ -1131,6 +1142,13 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
         Some(o) => return Err(format!("未知采样器 {o}（可选 raves / golden）")),
         None => rart_core::art::sampler::SamplerStyle::from_env(),
     };
+    if let Some(sv) = sweep_s {
+        return cmd_art_sweep(
+            &mesh, &materials, Path::new(out), mesh_path, mat_path,
+            points, rays, &sv, style, humidity, temperature, air_at,
+        );
+    }
+    println!("  材质 {} 种  {} 频段", materials.materials.len(), materials.band_centers_hz.len());
     println!("  采样器 {}（环境变量 SACORE_SAMPLER = {:?}）",
              style.name(), std::env::var("SACORE_SAMPLER").ok());
     println!("  采样 {points} 点/m²  {rays} 射线/半球（投两束），共面跳过 {:?}", skip_mode);
@@ -1186,8 +1204,9 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
             skip_mode, &art_opts)?
     };
     println!("  空气吸收: {humidity:.1}%RH / {temperature:.1}°C, 取值 {}",
-             if air_at == 1.0 { "fc（中心）".to_string() }
-             else { format!("fc/√2={:.0} Hz 基准（下边界）", air_at) });
+             if (air_at - 1.0).abs() < 1e-12 { "fc（中心）".to_string() }
+             else if (air_at - std::f64::consts::SQRT_2).abs() < 1e-12 { "fc/√2（下边界）".to_string() }
+             else { format!("fc/{air_at:.4}") });
     println!("  逃逸射线 {}/{} = {:.2}%（几何开口的直接指标）",
              model.raw_escaped, model.raw_total_rays,
              if model.raw_total_rays > 0 { model.raw_escaped as f64 / model.raw_total_rays as f64 * 100.0 } else { 0.0 });
@@ -1288,16 +1307,19 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
 fn cmd_art_sweep(
     mesh: &rart_core::Mesh, materials: &rart_core::bundle::Materials, out: &Path,
     mesh_path: &str, mat_path: &str, points: f64, rays: usize, svals: &[f64],
+    style: rart_core::art::sampler::SamplerStyle,
+    humidity: f64, temperature: f64, air_at: f64,
 ) -> rart_core::Result<()> {
-    println!("=== 散射系数扫描（一次积分，{} 个 s）===", svals.len());
+    println!("=== 散射系数扫描（一次积分，{} 个 s；采样器 {}，{humidity:.1}%RH / {temperature:.1}°C）===",
+             svals.len(), style.name());
     let t0 = std::time::Instant::now();
-    let raw = rart_core::art::full_integrate::integrate_raw_with(
-        rart_core::art::sampler::SamplerStyle::Raves, mesh, points, rays)?;
+    let raw = rart_core::art::full_integrate::integrate_raw_with(style, mesh, points, rays)?;
     let mut model = rart_core::art::kernel::assemble(&raw, mesh, rays, points, 343.2)?;
     model.patch_material = rart_core::art::kernel::patch_materials_from_mesh(mesh);
     println!("  积分完成 {:.1}s：{} 个 patch，{} 条可见路径",
              t0.elapsed().as_secs_f64(), model.num_patches, model.num_paths);
 
+    let pressure_kpa = rart_core::phys::air::AirParams::default().pressure_kpa;
     for &sv in svals {
         // 把材质表里的散射系数全替换成 sv
         let mut mats2 = materials.clone();
@@ -1305,7 +1327,7 @@ fn cmd_art_sweep(
             m.scattering = vec![sv; mats2.band_centers_hz.len()];
         }
         let mut m2 = model.clone();
-        rart_core::art::kernel::build_band_kernels(&mut m2, &mats2, 50.0, 20.0, 101.325)?;
+        rart_core::art::kernel::build_band_kernels_at(&mut m2, &mats2, humidity, temperature, pressure_kpa, air_at)?;
 
         let sub = out.join(format!("s{sv}"));
         std::fs::create_dir_all(&sub).map_err(|e| format!("建目录失败: {e}"))?;
