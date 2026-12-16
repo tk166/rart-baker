@@ -189,8 +189,8 @@ fn poles_report_round_trips() {
     let back: BakeReport = serde_json::from_str(&json).expect("读回失败（I3 的核心判据）");
     assert_eq!(back.bands.len(), rep.bands.len());
     assert!(back.bands[0].t30_s.is_some(), "有值的带必须读回 Some");
-    assert!(back.bands[1].t30_s.is_none() || back.bands[1].t30_s.is_some(),
-            "缺失的带必须是 None（不是 NaN）");
+    assert!(back.bands[1].t30_s.is_none(),
+            "缺失的带必须是 None（PLAN22_6 R-1：旧测试写成了 is_none || is_some 永真断言）");
     // 缺失的指标一律 None
     assert!(back.bands[0].c50_db.is_none(), "极点路径没有 C50 ⇒ 必须是 None");
 }

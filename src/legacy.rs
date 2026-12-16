@@ -1422,9 +1422,28 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     }
 
     let t = std::time::Instant::now();
-    let model = rart_core::art::full_integrate::integrate_full_opts(
-        style, &mesh, &materials, points, rays, humidity, temperature, 100.0, air_at,
-        skip_mode, &art_opts)?;
+    // `[PLAN22_6 R-4]` 统一使用 ISO 标准大气压 101.325 kPa 与 `AirParams` 入口
+    // （`--air-at upper` 保留旧 `integrate_full_opts` 兼容路径，同样用 101.325 kPa）。
+    let pressure_kpa = rart_core::phys::air::AirParams::default().pressure_kpa;
+    let model = if (air_at - 1.0).abs() < 1e-12 || (air_at - std::f64::consts::SQRT_2).abs() < 1e-12 {
+        let band_eval = if (air_at - 1.0).abs() < 1e-12 {
+            rart_core::phys::air::BandFreqEval::Center
+        } else {
+            rart_core::phys::air::BandFreqEval::LowerBoundary
+        };
+        let air_params = rart_core::phys::air::AirParams {
+            temperature_c: temperature,
+            relative_humidity_pct: humidity,
+            pressure_kpa,
+            band_eval,
+        };
+        rart_core::art::full_integrate::integrate_full_air_opts(
+            style, &mesh, &materials, points, rays, air_params, skip_mode, &art_opts)?
+    } else {
+        rart_core::art::full_integrate::integrate_full_opts(
+            style, &mesh, &materials, points, rays, humidity, temperature, pressure_kpa, air_at,
+            skip_mode, &art_opts)?
+    };
     println!("  空气吸收: {humidity:.1}%RH / {temperature:.1}°C, 取值 {}",
              if air_at == 1.0 { "fc（中心）".to_string() }
              else { format!("fc/√2={:.0} Hz 基准（下边界）", air_at) });
@@ -1545,7 +1564,7 @@ fn cmd_art_sweep(
             m.scattering = vec![sv; mats2.band_centers_hz.len()];
         }
         let mut m2 = model.clone();
-        rart_core::art::kernel::build_band_kernels(&mut m2, &mats2, 50.0, 20.0, 100.0)?;
+        rart_core::art::kernel::build_band_kernels(&mut m2, &mats2, 50.0, 20.0, 101.325)?;
 
         let sub = out.join(format!("s{sv}"));
         std::fs::create_dir_all(&sub).map_err(|e| format!("建目录失败: {e}"))?;
