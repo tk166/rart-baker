@@ -10,6 +10,10 @@ publish = false
 name = "rart-baker"
 path = "src/main.rs"
 
+[[bin]]
+name = "rart-eval"
+path = "src/bin/rart_eval.rs"
+
 [dependencies]
 # ⚠️ 现在是 **path 依赖**：三个仓都还没有远端，submodule 无从谈起。
 #    等 `rart-core` 推上远端后，改成 `git submodule` + tag 固定（`PLAN21 §1.1`）。

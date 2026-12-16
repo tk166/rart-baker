@@ -339,65 +339,21 @@ fn e_port(check: &str) -> Stage {
     }
 }
 
-/// 复用老 CLI 的 raves-OBJ 解析（`usemtl Patch_N_Mat_X` 命名），不重复实现。
+/// 委托给 `rart-core` 唯一 raves-OBJ 解析器（`PLAN22_6 Phase 3 / S1-C`）。
 fn load_prep_mesh(path: &Path) -> Result<rart_core::room::prep::Mesh, String> {
-    crate::legacy::load_mesh_for_preflight(path)
+    rart_core::Mesh::from_raves_obj(path, None)
 }
 
-pub fn load_materials_csv_public(path: &Path) -> Result<rart_core::bundle::Materials, String> { load_materials_csv(path) }
+pub fn load_materials_csv_public(path: &Path) -> Result<rart_core::bundle::Materials, String> {
+    rart_core::bundle::Materials::from_raves_csv(path)
+}
 
 fn load_materials_csv(path: &Path) -> Result<rart_core::bundle::Materials, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let head = lines.next().ok_or("materials.csv 为空")?;
-    let mut it = head.split(',');
-    if it.next().unwrap_or("").trim() != "Frequencies" {
-        return Err("materials.csv 第一行必须以 Frequencies 开头".into());
-    }
-    let bands: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
-    // ── 可选列：`transmission_loss`（逐带 TL，dB）。
-    // ⛔ 缺省 = 该材质**永不产生透射路径**（保护房间类，见 EVAL10 §2）。
-    let mut tl_col: Option<Vec<usize>> = None;
-    if let Some(pos) = head.split(',').map(|s| s.trim()).position(|s| s == "transmission_loss") {
-        tl_col = Some(vec![pos]);
-    }
-    let mut materials: std::collections::BTreeMap<String, rart_core::bundle::Material> = Default::default();
-    let mut expect_s: std::collections::HashSet<String> = Default::default();
-    let mut expect_t: std::collections::HashSet<String> = Default::default();
-    for line in lines {
-        let cols: Vec<&str> = line.split(',').collect();
-        let name = cols.first().map(|s| s.trim()).unwrap_or("").to_string();
-        // 系数 = 除首列与 TL 列之外的所有可解析数字
-        let skip: Vec<usize> = tl_col.clone().unwrap_or_default();
-        let c: Vec<f64> = cols.iter().enumerate().skip(1)
-            .filter(|(i, _)| !skip.contains(i))
-            .filter_map(|(_, s)| s.trim().parse().ok()).collect();
-        let full = if c.len() == 1 { vec![c[0]; bands.len()] }
-                   else if c.len() == bands.len() { c }
-                   else { return Err(format!("材质 {name} 系数个数 {} 不等于 1 或 {}", c.len(), bands.len())) };
-        if !materials.contains_key(&name) {
-            expect_s.insert(name.clone());
-            expect_t.insert(name.clone());
-            materials.insert(name, rart_core::bundle::Material {
-                absorption: full, scattering: vec![], transmission_loss: vec![] });
-        } else if expect_s.remove(&name) {
-            if let Some(m) = materials.get_mut(&name) { m.scattering = full }
-        } else if expect_t.remove(&name) {
-            // 第三行（可选）：透射损失 TL。**与前两行同列布局**（name + 各频带），
-            // `transmission_loss` 那一列只作"本表含 TL"的开关（标在表头，数据行留空）。
-            let tl: Vec<f64> = cols.iter().enumerate().skip(1)
-                .filter(|(i, _)| !skip.contains(i))
-                .filter_map(|(_, s)| s.trim().parse().ok()).collect();
-            if let Some(m) = materials.get_mut(&name) {
-                m.transmission_loss = if tl.len() == 1 { vec![tl[0]; bands.len()] } else { tl };
-            }
-        } else { return Err(format!("材质 {name} 出现超过两次")) }
-    }
-    Ok(rart_core::bundle::Materials { band_centers_hz: bands, materials })
+    rart_core::bundle::Materials::from_raves_csv(path)
 }
 
 fn run_cli(stage: Stage, args: &[String]) -> Result<(), BakerError> {
-    let code = crate::legacy::run(args.to_vec());
+    let code = crate::legacy::run_baker(args.to_vec());
     if code != 0 {
         return Err(BakerError::new(stage, format!("老 CLI `{}` 退出码 {code}", args[0])));
     }

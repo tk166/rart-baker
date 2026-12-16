@@ -29,34 +29,21 @@
 use rart_core::bundle::{Bundle, Mode, Poles, Recipe, Topology};
 use std::path::{Path, PathBuf};
 
-/// 老 CLI 的入口（移植件）。返回**退出码**，不自己 `exit`——让调用方决定怎么处理。
-///
-/// `[为什么返回码而不是 `()`]` 老的 16 个子命令本来就靠退出码表达结果，
-/// 保留它才能被脚本/CI 直接复用。
-pub fn run(args: Vec<String>) -> i32 {
+/// 生产烘焙类旧子命令入口（8 个子命令）。返回退出码，不自己 `exit`。
+pub fn run_baker(args: Vec<String>) -> i32 {
     if args.is_empty() {
-        usage();
         return 2;
     }
     let r = match args[0].as_str() {
         "inspect" => cmd_inspect(args.get(1).map(String::as_str)),
         "repair" => cmd_repair(&args),
         "from-raves" => cmd_from_raves(&args),
-        "verify" => cmd_verify(args.get(1).map(String::as_str)),
-        "solve" => cmd_solve(&args),
         "modart" => cmd_modart(&args),
-        "integrate" => cmd_integrate(&args),
         "art" => cmd_art(&args),
         "bake" => cmd_bake(&args),
-        "t60" => cmd_t60(&args),
-        "bench-lu" => cmd_bench_lu(&args),
         "cavity" => cmd_cavity(&args),
         "dedupe" => cmd_dedupe(&args),
-        "fem" => cmd_fem(&args),
-        "early" => cmd_early(&args),
-        "latet60" => cmd_latet60(&args),
-        "-h" | "--help" | "help" => { usage(); Ok(()) }
-        other => Err(format!("未知子命令 {other}（用 --help 看用法）")),
+        other => Err(format!("未知烘焙子命令 {other}（用 rart-baker --help 看用法）")),
     };
     match r {
         Ok(()) => 0,
@@ -67,30 +54,29 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
-fn usage() {
-    eprintln!(
-        "rart-baker (legacy) —— 空间音频离线烘焙\n\
-         \n\
-         用法:\n\
-         \x20 baker-cli inspect   <mesh.obj>                 几何健康检查\n\
-         \x20 baker-cli repair    <mesh.obj> -o <out.obj>    去重/焊接/共面聚类\n\
-         \x20 baker-cli from-raves <raves_dir> -o <out.sabundle>  导入 raves 产物\n\
-         \x20 baker-cli verify    <bundle_dir>               与 Eyring 对拍\n\
-         \x20 baker-cli solve     <art_kernel.mtx> [--nev N]  用自研 ARPACK 求极点\n\
-         \x20 baker-cli modart    <raves_dir> [--nev N]       完整 MoD-ART（含延迟线）并与 raves 对拍\n\
-         \x20 baker-cli integrate <raves_dir> [--gpu] [--points P] [--rays R]\n\
-         \x20 baker-cli art       <mesh.obj> --materials <csv> -o <out_dir>\n\
-         \x20                     [--points P] [--rays R] [--sampler raves|golden]\n\
-         \x20                     [--sweep-s 0,0.25,0.5,0.75,1]\n\
-         \x20                                             完整自研 ART（两束射线）→ raves 格式产物\n\
-         \x20 baker-cli t60       <raves_dir> --methods perron,edc [--bands 1,2] [--fs 2000]
-         \x20 baker-cli bake      <raves_dir> -o <out.sabundle> [--nev N]\n\
-         \x20                                             完整自研管线：ART→SSM→极点→残差→产物\n\
-         \x20                                             ART 形状因子积分（可选用 GPU 并交叉验证）\n\
-         \n\
-         说明:\n\
-         \x20 每个子命令是一个独立的关卡，各自有判据；失败时退出码非 0。"
-    );
+/// 评测/仿真/科研类旧子命令入口（8 个子命令）。返回退出码，不自己 `exit`。
+pub fn run_eval(args: Vec<String>) -> i32 {
+    if args.is_empty() {
+        return 2;
+    }
+    let r = match args[0].as_str() {
+        "verify" => cmd_verify(args.get(1).map(String::as_str)),
+        "solve" => cmd_solve(&args),
+        "integrate" => cmd_integrate(&args),
+        "t60" => cmd_t60(&args),
+        "bench-lu" => cmd_bench_lu(&args),
+        "fem" => cmd_fem(&args),
+        "early" => cmd_early(&args),
+        "latet60" => cmd_latet60(&args),
+        other => Err(format!("未知评测子命令 {other}（用 rart-eval --help 看用法）")),
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("❌ {e}");
+            1
+        }
+    }
 }
 
 fn cmd_inspect(path: Option<&str>) -> rart_core::Result<()> {
@@ -176,15 +162,14 @@ fn cmd_from_raves(args: &[String]) -> rart_core::Result<()> {
 
     println!("=== 导入 raves 产物：{} ===", src.display());
 
-    // 1. 几何
-    let mesh = load_raves_obj(&src.join("mesh.obj"))?;
-    println!("  几何：{} 顶点  {} 三角形  {} patch",
-             mesh.num_vertices(), mesh.num_triangles(), mesh.num_patches());
-
-    // 2. 材质
+    // 1. 材质与几何（材质先读，几何按 CSV 键序绑定 material_id）
     let materials = load_raves_materials(&src.join("materials.csv"))?;
     println!("  材质：{} 种  {} 频段",
              materials.materials.len(), materials.band_centers_hz.len());
+
+    let mesh = load_raves_obj_bound(&src.join("mesh.obj"), &materials)?;
+    println!("  几何：{} 顶点  {} 三角形  {} patch",
+             mesh.num_vertices(), mesh.num_triangles(), mesh.num_patches());
 
     // 3. 模态
     let (modes, modes_per_band) = load_raves_modart(&src.join("MoD-ART.csv"))?;
@@ -297,204 +282,26 @@ fn now_iso8601() -> String {
     format!("{secs}")  // 简化：Unix 秒。若需要 ISO，接入 chrono 时替换
 }
 
+/// 委托给 `rart-core` 唯一 OBJ 解析器（`PLAN22_6 Phase 3 / S1-C`）。
 fn load_obj(path: &Path) -> rart_core::Result<rart_core::Mesh> {
-    let txt = std::fs::read_to_string(path)
-        .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
-    let mut mesh = rart_core::Mesh::default();
-    let mut cur_patch = 0u32;
-    let mut patch_names: std::collections::HashMap<String, u32> = Default::default();
-    for line in txt.lines() {
-        let l = line.split('#').next().unwrap_or("").trim();
-        if l.is_empty() { continue }
-        let mut it = l.split_whitespace();
-        match it.next() {
-            Some("v") => {
-                for _ in 0..3 {
-                    let c: f32 = it.next().ok_or("顶点坐标不足 3 个")?
-                        .parse().map_err(|e| format!("顶点解析失败: {e}"))?;
-                    mesh.vertices.push(c);
-                }
-            }
-            Some("usemtl") => {
-                let name = it.next().unwrap_or("default").to_string();
-                let next = patch_names.len() as u32;
-                cur_patch = *patch_names.entry(name).or_insert(next);
-            }
-            Some("f") => {
-                let idx: Vec<u32> = it.filter_map(|t| t.split('/').next())
-                    .filter_map(|s| s.parse::<i64>().ok())
-                    .map(|i| if i < 0 { 0 } else { (i - 1) as u32 })
-                    .collect();
-                // 三角化扇形
-                // 普通 OBJ 的材质由调用方另行指定（不是 `Patch_N_Mat_X` 格式）⇒ 这里填 0
-                for k in 1..idx.len().saturating_sub(1) {
-                    mesh.triangles.extend([idx[0], idx[k], idx[k + 1]]);
-                    mesh.patch_ids.push(cur_patch);
-                    mesh.material_ids.push(0);
-                }
-            }
-            _ => {}
-        }
-    }
-    mesh.validate()?;
-    Ok(mesh)
+    rart_core::Mesh::from_obj(path)
 }
 
-/// 给预检用的入口（只是把私有解析器暴露出来，不做任何额外处理）。
+/// 给预检用的入口（委托给 `rart-core::Mesh::from_raves_obj`）。
 pub fn load_mesh_for_preflight(path: &Path) -> rart_core::Result<rart_core::Mesh> {
-    load_raves_obj(path)
+    rart_core::Mesh::from_raves_obj(path, None)
 }
 
-fn load_raves_obj(path: &Path) -> rart_core::Result<rart_core::Mesh> {
-    load_raves_obj_inner(path, None)
-}
-
-/// `materials = Some(..)` ⇒ 材质下标按 CSV 键序；`None` ⇒ 退回"OBJ 出现名排序"（仅 preflight）。
-fn load_raves_obj_inner(
-    path: &Path, materials: Option<&rart_core::bundle::Materials>,
-) -> rart_core::Result<rart_core::Mesh> {
-    // raves 的 OBJ 与普通 OBJ 的差别：`usemtl Patch_N_Mat_X`
-    // ⇒ patch id 从名字里取，不从出现顺序取
-    let txt = std::fs::read_to_string(path)
-        .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
-    let mut mesh = rart_core::Mesh::default();
-    let mut cur_patch = 0u32;
-    // ⚠️⚠️ `cur_mat` 必须真的用上：原来这里 `mesh.material_ids.push(0)` **恒为 0**，
-    // 于是 `patch_materials_from_mesh` 给每个 patch 都返回 0（= plaster），
-    // 所有 patch 都用 plaster 的 α/s ⇒ 与 raves 的 wood/concrete 不符。
-    //
-    // `[实测]` 从 raves 的 band 核逐列反解系数，得到
-    //   patch 0-1  wood(α=0.15) / patch 2-5  plaster(α=0.02) /
-    //   patch 6-9  concrete(α=0.01) / patch 10-11 wood
-    // 而按 `push(0)` 的话 12 个 patch 全是 plaster ⇒ 少数行整体差 1.5~2.0 倍
-    // （正是两个材质 s 相差 2 倍的地方），端到端 T60 差 35~38%。
-    let mut cur_mat = 0u32;
-    let mut names: std::collections::BTreeMap<String, u32> = Default::default();
-    let mut mat_names: std::collections::BTreeMap<String, u32> = Default::default();
-    for line in txt.lines() {
-        let l = line.split('#').next().unwrap_or("").trim();
-        if l.is_empty() { continue }
-        let mut it = l.split_whitespace();
-        match it.next() {
-            Some("v") => for _ in 0..3 {
-                let c: f32 = it.next().ok_or("顶点坐标不足")?
-                    .parse().map_err(|e| format!("顶点解析失败: {e}"))?;
-                mesh.vertices.push(c);
-            },
-            Some("usemtl") => {
-                let raw = it.next().unwrap_or("Patch_1_Mat_default");
-                // 形如 Patch_<n>_Mat_<material>
-                let parts: Vec<&str> = raw.split("_Mat_").collect();
-                let mat = parts.get(1).copied().unwrap_or("default").to_string();
-                // ⚠️⚠️ 材质下标必须与 `rart_core::bundle::Materials.materials` 的键序一致，
-                // 而那是 **`BTreeMap`（字典序）**，不是出现顺序！
-                //
-                // `[实测]` 我原来用出现顺序 ⇒ wood=0/plaster=1/concrete=2，
-                // 而 BTreeMap 是 concrete=0/plaster=1/wood=2 ⇒ **完全错配**，
-                // 每个 patch 都拿到了错的 α/s（端到端 T60 差 35~38%）。
-                //
-                // 解法：先记名字，读完整个文件后按字典序排序再赋下标（见下面的 remap）。
-                let nextm = mat_names.len() as u32;
-                cur_mat = *mat_names.entry(mat).or_insert(nextm);
-                // 先算 next id，再插（避免闭包里再借 names）
-                let next = names.len() as u32;
-                cur_patch = *names.entry(raw.to_string()).or_insert(next);
-            }
-            Some("f") => {
-                let idx: Vec<u32> = it.filter_map(|t| t.split('/').next())
-                    .filter_map(|s| s.parse::<u32>().ok())
-                    .map(|i| i.saturating_sub(1))
-                    .collect();
-                for k in 1..idx.len().saturating_sub(1) {
-                    mesh.triangles.extend([idx[0], idx[k], idx[k + 1]]);
-                    mesh.patch_ids.push(cur_patch);
-                    mesh.material_ids.push(cur_mat);
-                }
-            }
-            _ => {}
-        }
-    }
-    // ── 把「出现序」的 material_id 重映射成「**CSV 键序**」──
-    //
-    // ⚠️⚠️ `[S0-B / REV-F4]` 旧实现按"**本 OBJ 出现过的材质名**"排序（`mat_names.keys()`），
-    // 而 ART 积分按 **`materials.csv` 全表**的 BTreeMap 键序取 α/s。
-    // 两者只在"CSV 恰好只含 OBJ 用到的材质"时一致；用公共建材库时**全部静默错配**。
-    // 现在优先按传入的 `materials` 定序（缺材质报错）；没有 `materials` 时退回旧序
-    // （只用于 preflight 这类不碰 α/s 的场景）。
-    let names_in_occ: Vec<String> = (0..mat_names.len())
-        .map(|i| mat_names.iter().find(|(_, &v)| v == i as u32).map(|(k, _)| k.clone())
-            .unwrap_or_default())
-        .collect();
-    match materials {
-        Some(mats) => {
-            let remap = rart_core::art::kernel::material_ids_in_csv_order(&names_in_occ, mats)
-                .map_err(|e| format!("材质映射失败（{}）：{e}", path.display()))?;
-            for mid in mesh.material_ids.iter_mut() { *mid = remap[*mid as usize] }
-        }
-        None => {
-            let mut sorted: Vec<&String> = mat_names.keys().collect();
-            sorted.sort();
-            let rank: std::collections::BTreeMap<&String, u32> =
-                sorted.iter().enumerate().map(|(i, n)| (*n, i as u32)).collect();
-            for mid in mesh.material_ids.iter_mut() {
-                *mid = rank[&names_in_occ[*mid as usize]]
-            }
-        }
-    }
-    mesh.validate()?;
-    Ok(mesh)
-}
-
-/// 同 [`load_raves_obj`]，但**按给定的 `materials` 定序**（生产路径必须用这个）。
-///
-/// 缺材质时返回 `Err`，而不是把该面静默当成 α=0。
+/// 按给定 `materials` 定序读取 raves OBJ（生产路径必须用这个，缺材质报错）。
 pub fn load_raves_obj_bound(
     path: &Path, materials: &rart_core::bundle::Materials,
 ) -> rart_core::Result<rart_core::Mesh> {
-    load_raves_obj_inner(path, Some(materials))
+    rart_core::Mesh::from_raves_obj(path, Some(materials))
 }
 
+/// 委托给 `rart-core` 唯一 `materials.csv` 解析器（严格要求 α 与 s 两行）。
 fn load_raves_materials(path: &Path) -> rart_core::Result<rart_core::bundle::Materials> {
-    let txt = std::fs::read_to_string(path)
-        .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
-    let mut lines = txt.lines().filter(|l| !l.trim().is_empty());
-    let head = lines.next().ok_or("materials.csv 为空")?;
-    let mut it = head.split(',');
-    let key = it.next().unwrap_or("").trim();
-    if key != "Frequencies" {
-        return Err(format!("materials.csv 第一行必须以 Frequencies 开头，实际 {key:?}"));
-    }
-    let bands: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
-
-    let mut materials: std::collections::BTreeMap<String, rart_core::bundle::Material> = Default::default();
-    let mut expecting_scatter: std::collections::HashSet<String> = Default::default();
-    for line in lines {
-        let mut it = line.split(',');
-        let name = it.next().unwrap_or("").trim().to_string();
-        let coeffs: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
-        let full = if coeffs.len() == 1 {
-            vec![coeffs[0]; bands.len()]
-        } else if coeffs.len() == bands.len() {
-            coeffs
-        } else {
-            return Err(format!("材质 {name} 的系数个数 {} 既不等于 1 也不等于频段数 {}",
-                               coeffs.len(), bands.len()));
-        };
-        if !materials.contains_key(&name) {
-            expecting_scatter.insert(name.clone());
-            materials.insert(name, rart_core::bundle::Material { absorption: full, scattering: vec![], transmission_loss: vec![] });
-        } else if expecting_scatter.remove(&name) {
-            if let Some(m) = materials.get_mut(&name) { m.scattering = full; }
-        } else {
-            return Err(format!("材质 {name} 出现超过两次（应各一次 α 与 s）"));
-        }
-    }
-    if !expecting_scatter.is_empty() {
-        return Err(format!("这些材质只有 α 没有 s：{expecting_scatter:?}"));
-    }
-    let m = rart_core::bundle::Materials { band_centers_hz: bands, materials };
-    m.validate()?;
-    Ok(m)
+    rart_core::bundle::Materials::from_raves_csv_strict(path)
 }
 
 fn load_raves_modart(path: &Path) -> rart_core::Result<(Vec<Mode>, std::collections::BTreeMap<u32, usize>)> {
@@ -1301,61 +1108,9 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     let sweep_s: Option<Vec<f64>> = arg_value(args, "--sweep-s")
         .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect());
 
-    // 读几何
-    let txt = std::fs::read_to_string(mesh_path)
-        .map_err(|e| format!("读 {mesh_path} 失败: {e}"))?;
-    let mut vertices = Vec::new();
-    let mut triangles = Vec::new();
-    let mut patch_ids: Vec<u32> = Vec::new();
-    let mut material_ids: Vec<u32> = Vec::new();
-    let mut names: std::collections::BTreeMap<String, u32> = Default::default();
-    let mut mnames: std::collections::BTreeMap<String, u32> = Default::default();
-    let mut cur = 0u32;
-    let mut cur_mat = 0u32;
-    for line in txt.lines() {
-        let l = line.split('#').next().unwrap_or("").trim();
-        if l.is_empty() { continue }
-        let mut it = l.split_whitespace();
-        match it.next() {
-            Some("v") => for _ in 0..3 {
-                vertices.push(it.next().ok_or("顶点坐标不足")?
-                    .parse::<f32>().map_err(|e| format!("顶点解析: {e}"))?)
-            },
-            Some("usemtl") => {
-                let raw = it.next().unwrap_or("Patch_1_Mat_default");
-                let mat = raw.split("_Mat_").nth(1).unwrap_or("default").to_string();
-                let nm = mnames.len() as u32;
-                cur_mat = *mnames.entry(mat).or_insert(nm);
-                let np_ = names.len() as u32;
-                cur = *names.entry(raw.to_string()).or_insert(np_);
-            }
-            Some("f") => {
-                let idx: Vec<u32> = it.filter_map(|t| t.split('/').next())
-                    .filter_map(|s| s.parse::<u32>().ok())
-                    .map(|i| i.saturating_sub(1)).collect();
-                for k in 1..idx.len().saturating_sub(1) {
-                    triangles.extend([idx[0], idx[k], idx[k + 1]]);
-                    patch_ids.push(cur);
-                    material_ids.push(cur_mat);
-                }
-            }
-            _ => {}
-        }
-    }
-    // ⚠️⚠️ 材质下标必须与 `rart_core::bundle::Materials.materials` 的键序一致 ——
-    // 那是 **`BTreeMap`（字典序）**，而上面 `mnames` 给的是**出现序**。
-    //
-    // `[实测]` 出现序 = wood(0)/plaster(1)/concrete(2)，
-    // 而 BTreeMap 是 concrete(0)/plaster(1)/wood(2) ⇒ **完全错配**，
-    // 每个 patch 都拿到错的 α/s ⇒ 端到端 T60 差 35~38%，
-    // band 核在少数行出现 1.5~2.0 倍的整体偏差
-    // （正是 wood 的 s=0.1 与另一个材质相差 2 倍的地方）。
-    // ⚠️⚠️ `[S0-B / REV-F4]` 材质下标必须与 `materials.csv` 的 **BTreeMap 键序**一致，
-    // 而 ART 积分（`kernel.rs` 的 `build_band_kernels_at`）正是按那个序取 α/s。
-    // 旧实现按"本 OBJ 出现过的材质名"排序 ⇒ **CSV 含多余材质时全部静默错配**。
-    // 现在延后到 materials load 之后重映射（见下方 `rebind`），并缺材质直接报错。
-    let mut mesh = rart_core::Mesh { vertices, triangles, patch_ids, material_ids };
-    mesh.validate()?;
+    // 读材质与几何（统一委托给 rart-core，按 CSV 键序绑定 material_id，缺材质报错）
+    let materials = load_raves_materials(Path::new(mat_path))?;
+    let mesh = load_raves_obj_bound(Path::new(mesh_path), &materials)?;
     println!("=== 自研 ART ===");
     println!("  几何 {} 三角形  {} patch  面积 {:.2} m²",
              mesh.num_triangles(), mesh.num_patches(), mesh.surface_area());
@@ -1363,20 +1118,6 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     if !inward.is_inward() {
         return Err(format!("法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 会算错",
                            inward.inward, inward.outward));
-    }
-    let materials = load_raves_materials(Path::new(mat_path))?;
-    // `[S0-B / REV-F4]` 把"OBJ 出现序 id"重映射成"**CSV 键序** id"；缺材质 ⇒ 报错退出
-    {
-        let name_of_occ: std::collections::BTreeMap<u32, String> =
-            mnames.iter().map(|(k, &v)| (v, k.clone())).collect();
-        let local: Vec<String> = (0..name_of_occ.len())
-            .map(|i| name_of_occ.get(&(i as u32)).cloned().unwrap_or_default())
-            .collect();
-        let remap = rart_core::art::kernel::material_ids_in_csv_order(&local, &materials)
-            .map_err(|e| format!("材质映射失败：{e}"))?;
-        for mid in mesh.material_ids.iter_mut() {
-            *mid = remap[*mid as usize];
-        }
     }
     if let Some(sv) = sweep_s {
         return cmd_art_sweep(&mesh, &materials, Path::new(out), mesh_path, mat_path,
