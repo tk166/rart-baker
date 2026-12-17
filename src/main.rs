@@ -59,7 +59,20 @@ fn main() {
         Some("gate") => cmd_gate(&args),
         Some("report") => cmd_report(&args),
         Some("stages") => cmd_stages(),
-        Some(cmd) if BAKER_LEGACY_CMDS.contains(&cmd) => rart_baker::legacy::run_baker(args),
+        Some(cmd) if BAKER_LEGACY_CMDS.contains(&cmd) => {
+            let cmd_name = cmd.to_string();
+            let out_arg = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
+            let code = rart_baker::legacy::run_baker(args);
+            if code == 0 && (cmd_name == "art" || cmd_name == "bake") {
+                if let Some(o) = out_arg {
+                    let _ = run_meta().write_sidecar(
+                        Path::new(&o),
+                        &[("subcommand", cmd_name)],
+                    );
+                }
+            }
+            code
+        }
         Some(cmd) if EVAL_CMDS.contains(&cmd) => {
             eprintln!("❌ 子命令 `{cmd}` 属于评测/仿真工具集，已拆分至 `rart-eval`。");
             eprintln!("   请改用：rart-eval {cmd} ...（或运行 `rart-eval --help`）");
@@ -171,11 +184,25 @@ fn cmd_build(args: &[String]) -> i32 {
     println!("   复现：`oracle/rac` 的 rac-levels <bundle>，再跑 rart-spatial 的 tests/level_probe.rs");
     let _ = (worst_tilt, worst_t60);
     println!("用时 {:.1} s", t0.elapsed().as_secs_f64());
-    // 报告落盘（使用统一 from_bundle 口径，见 PLAN22_4 I2）
+    // 报告落盘（使用统一 from_bundle 口径，写盘失败显式告警，不再静默吞错）
     let rep = rart_baker::BakeReport::from_bundle(&o.bundle);
-    if let Ok(j) = serde_json::to_string_pretty(&rep) {
-        let _ = std::fs::write(out_path.join("report.json"), j);
+    match serde_json::to_string_pretty(&rep) {
+        Ok(j) => {
+            let rep_path = out_path.join("report.json");
+            if let Err(e) = std::fs::write(&rep_path, j) {
+                eprintln!("⚠️ 写入 {} 失败: {e}", rep_path.display());
+            }
+        }
+        Err(e) => eprintln!("⚠️ 序列化 report.json 失败: {e}"),
     }
+    let _ = run_meta().write_sidecar(
+        &out_path,
+        &[
+            ("subcommand", "build".into()),
+            ("t60_gate_ok", t60_ok.to_string()),
+            ("worst_t60_err_pct", if worst_t60.is_finite() { format!("{worst_t60:.2}") } else { "NaN".into() }),
+        ],
+    );
     if !t60_ok { println!("❌ M2 门禁 ① 未过"); 1 } else { println!("✅ M2 门禁 ① 通过（② 为开放项）"); 0 }
 }
 

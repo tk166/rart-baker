@@ -444,7 +444,7 @@ fn reflective_taps(
 ///
 /// `[通用性]` 与场景无关：任何有限面（板、阵列、墙）都适用；大平面（地面）恒为真。
 fn chain_feasible(
-    groups: &[early::PlaneGroup], mesh: &MeshData, chain: &[u32],
+    groups: &[early::PlaneGroup], mesh: &MeshData, occ: &Occluder<'_>, chain: &[u32],
     start: [f64; 3], end: [f64; 3], tol: f64,
 ) -> bool {
     // `end` 必须是**真实路径的下一个点**（衍射点 q，或对侧端点）。
@@ -492,7 +492,6 @@ fn chain_feasible(
     for gi in chain {
         if let Some(g) = groups.get(*gi as usize) { exclude.extend_from_slice(&g.tris) }
     }
-    let occ = Occluder::new(mesh);
     let mut prev = start;
     for p in pts.iter() {
         if occ.blocked_excluding(prev, *p, None, &exclude) { return false }
@@ -687,6 +686,10 @@ pub fn simulate_dir_diff_general(
     max_k: u8, min_excess: f64, lit_ok: bool,
 ) -> OmniIr {
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let dbg_omni = std::env::var("OMNI_DEBUG").is_ok();
+    let dbg_omni2 = std::env::var("OMNI_DEBUG2").is_ok();
+    let dbg_omni5 = std::env::var("OMNI_DEBUG5").is_ok();
+    let legacy_vis = std::env::var("OMNI_LEGACY_VIS").is_ok();
     // ── 进度埋点（`EVAL14`）：默认静默，`RART_PROGRESS=1` 时每阶段打一行
     let mut rep = rart_core::progress::Reporter::new("sim");
     let groups = {
@@ -781,14 +784,14 @@ pub fn simulate_dir_diff_general(
             }
             let require_shadow = !lit_ok && sg.is_empty() && rg.is_empty();
             let check = |q: [f64; 3]| -> bool {
-                chain_feasible(&groups, mesh, sg, src, q, tol)
-                    && chain_feasible(&groups, mesh, rg, rcv, q, tol)
+                chain_feasible(&groups, mesh, &occ, sg, src, q, tol)
+                    && chain_feasible(&groups, mesh, &occ, rg, rcv, q, tol)
             };
             // ⚠️ `[2026-12-14]` **统一可见性口径（两集分离）**：阴影门只排除"镜像链用到的反射面"，
             //    衍射段可见性额外排除**棱所属连通体**（否则箱体的另一半顶面三角会挡住它自己的棱）。
             //    这正是 `--diff-patch-self`（能找 RS6 顶棱、不能叠镜像链）与 `--diffraction`
             //    （能叠镜像链、丢顶棱）两套互斥口径的病根。见 `edges::diffraction_paths_unified`。
-            let paths = if std::env::var("OMNI_LEGACY_VIS").is_ok() {
+            let paths = if legacy_vis {
                 edges::diffraction_paths_checked(&occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &check)
             } else {
                 edges::diffraction_paths_unified(&occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &comp, &check)
@@ -813,7 +816,7 @@ pub fn simulate_dir_diff_general(
                     amp[b] = mag / pth.length.max(1e-6) * refl[b] * g_emit[b];
                     ph[b] = im.atan2(re);
                 }
-                if std::env::var("OMNI_DEBUG2").is_ok() {
+                if dbg_omni2 {
                     let p0 = sub(pth.point, src);
                     let p1 = sub(rcv, pth.point);
                     let ang = |a: [f64; 3], b: [f64; 3]| {
@@ -835,7 +838,7 @@ pub fn simulate_dir_diff_general(
     drop(st);   // 阶段完成行（不受节流）
     }
 
-    if std::env::var("OMNI_DEBUG").is_ok() {
+    if dbg_omni {
         eprintln!("[arrivals] {} 条（coherent {} / incoherent {}）",
             arrivals.len(),
             arrivals.iter().filter(|a| a.coherent).count(),
@@ -931,7 +934,7 @@ pub fn simulate_dir_diff_general(
                 let spread = 1.0 / (s1 * s2 * s3 * (s1 + s2 + s3)).sqrt();
                 let d1 = double_edge_d(mesh, &ed[i], src, q1, q2, k, s2);
                 let d2 = double_edge_d(mesh, &ed[j], q1, q2, rcv, k, s1 + s2);
-                if std::env::var("OMNI_DEBUG5").is_ok() {
+                if dbg_omni5 {
                     let (ps1, pr1) = edges::double_angles(mesh, &ed[i], src, q2);
                     let (ps2, pr2) = edges::double_angles(mesh, &ed[j], q1, rcv);
                     eprintln!("[DD] L={L:.4} n1={:.2} n2={:.2} φs1={:.3} φr1={:.3} φs2={:.3} φr2={:.3} |D1|=({:+.3e},{:+.3e}) |D2|=({:+.3e},{:+.3e}) spread={:.3e}",
@@ -954,7 +957,7 @@ pub fn simulate_dir_diff_general(
 
 let n = (duration_s * fs) as usize;
     let mut bands = vec![vec![0.0f64; n]; N_BANDS];
-    if std::env::var("OMNI_DEBUG").is_ok() {
+    if dbg_omni {
         eprintln!("[arrivals] {} 条（coherent {} / incoherent {}）",
             arrivals.len(),
             arrivals.iter().filter(|a| a.coherent).count(),
@@ -1276,7 +1279,8 @@ mod chain_occlusion_tests {
         let (gs, top) = top_group(&m);
         let src = [-2.0, 0.0, 0.25];
         let q = [3.0, 0.0, 0.2];
-        let ok = chain_feasible(&gs, &m, &[top], src, q, 1e-3);
+        let occ = super::Occluder::new(&m);
+        let ok = chain_feasible(&gs, &m, &occ, &[top], src, q, 1e-3);
         println!("带侧壁：chain_feasible = {ok}（应 false —— 真实段被箱体挡住）");
         assert!(!ok, "真实折线被物体挡住时必须判不可行（R5a）");
     }
@@ -1289,7 +1293,8 @@ mod chain_occlusion_tests {
         let (gs, top) = top_group(&m);
         let src = [-2.0, 0.0, 0.25];
         let q = [3.0, 0.0, 0.2];
-        let ok = chain_feasible(&gs, &m, &[top], src, q, 1e-3);
+        let occ = super::Occluder::new(&m);
+        let ok = chain_feasible(&gs, &m, &occ, &[top], src, q, 1e-3);
         println!("只剩顶面：chain_feasible = {ok}（应 true）");
         assert!(ok, "无遮挡时必须判可行（R5b：防过修）");
     }

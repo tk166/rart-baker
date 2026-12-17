@@ -141,18 +141,72 @@ pub fn check_bundle(b: &Bundle) -> Verdict {
                                  format!("{} 个极点全部 |λ|<1", b.poles.modes.len())));
     }
 
-    // ⑤ 特征向量等长（RAC 直接按等长下标取值，不等长是静默算错）
+    // ⑤ 特征向量等长 + 与 PathTable 槽位数一致
     let np = b.poles.modes.first().map_or(0, |m| m.left.len());
     match b.poles.validate(np) {
-        Ok(()) => v.gates.push(Gate::pass(Stage::Modal, "eigenvector-shape", format!("长度一致 = {np}"))),
+        Ok(()) => {
+            if let Some(t) = &b.poles.paths {
+                if t.num_slots != np {
+                    v.gates.push(Gate::fail(
+                        Stage::Modal, "eigenvector-shape",
+                        format!("特征向量长度 {np} ≠ path_table.num_slots {}", t.num_slots),
+                    ));
+                } else {
+                    v.gates.push(Gate::pass(
+                        Stage::Modal, "eigenvector-shape",
+                        format!("长度一致 = {np}（与 path_table 对齐）"),
+                    ));
+                }
+            } else {
+                v.gates.push(Gate::pass(Stage::Modal, "eigenvector-shape", format!("长度一致 = {np}")));
+            }
+        }
         Err(e) => v.gates.push(Gate::fail(Stage::Modal, "eigenvector-shape", e)),
     }
 
-    // ⑥ 逐带覆盖：有极点的带数 vs 频段数
-    let covered = (1..=N_BANDS as u32)
+    // ⑥ 逐带覆盖：有极点的带数 vs 材质声明频段数（缺带发出 Warn）
+    let expect_bands = b.materials.band_centers_hz.len().max(1);
+    let covered = (1..=expect_bands as u32)
         .filter(|b_| b.poles.modes.iter().any(|m| m.band == *b_)).count();
-    v.gates.push(Gate::pass(Stage::Modal, "band-coverage",
-                             format!("{covered}/{} 个带有极点", N_BANDS)));
+    if covered < expect_bands {
+        v.gates.push(Gate::warn(
+            Stage::Modal, "band-coverage",
+            format!("仅 {covered}/{expect_bands} 个频带有极点（缺失频带将在运行时退回 Sabine）"),
+        ));
+    } else {
+        v.gates.push(Gate::pass(
+            Stage::Modal, "band-coverage",
+            format!("{covered}/{expect_bands} 个频带均有极点"),
+        ));
+    }
+
+    // ⑥b `band_summary` 与 H6 记录长度闸
+    if b.poles.band_summary.is_empty() {
+        v.gates.push(Gate::warn(
+            Stage::Modal, "band-summary",
+            "产物缺少 band_summary（旧产物或未做 EDC 汇总，验收将降级为最慢极点）",
+        ));
+    } else {
+        let short_hz: Vec<String> = b
+            .poles
+            .band_summary
+            .iter()
+            .filter(|s| s.record_short)
+            .map(|s| format!("{:.0}Hz", s.band_hz))
+            .collect();
+        if !short_hz.is_empty() {
+            v.gates.push(Gate::warn(
+                Stage::Modal, "h6-record-length",
+                format!("{} 个频带记录余量不足 (record_short)：{}，不可用于正式验收",
+                        short_hz.len(), short_hz.join(", ")),
+            ));
+        } else {
+            v.gates.push(Gate::pass(
+                Stage::Modal, "band-summary",
+                format!("{} 个频带均含完整 EDC/H6 汇总", b.poles.band_summary.len()),
+            ));
+        }
+    }
 
     // ⑦ 路径表：v1.1 起应有（缺了表示旧产物，运行时按"槽位 = 路径号"退让）
     match &b.poles.paths {

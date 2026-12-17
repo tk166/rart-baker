@@ -68,6 +68,15 @@ pub struct BakeReport {
     pub bands: Vec<BandMetric>,
     /// 口径说明，跟着报告走（防止脱离文档后数字被误读）
     pub note: String,
+    // ── 结构化验收字段（Phase B，向后兼容旧版无此字段的 JSON）──
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convention: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub short_bands_hz: Vec<f64>,
 }
 
 impl BakeReport {
@@ -101,8 +110,16 @@ impl BakeReport {
                 ts_ms: fin(m::centre_time(&x, fs) * 1e3),
             });
         }
-        Self { source: Source::Ir, fs: fin(fs), bands,
-               note: "t30 = metrics::t30()，即 ISO 3382-1 的 T30（−5…−35 dB 段斜率按 60 dB 外推，已含外推，勿再 ×2）；逐带计算（对该带滤波后的 IR）。⛔ ISO 3382-1 无 T60 参数".into() }
+        Self {
+            source: Source::Ir,
+            fs: fin(fs),
+            bands,
+            note: "t30 = metrics::t30()，即 ISO 3382-1 的 T30（−5…−35 dB 段斜率按 60 dB 外推，已含外推，勿再 ×2）；逐带计算（对该带滤波后的 IR）。⛔ ISO 3382-1 无 T60 参数".into(),
+            convention: Some("iso".into()),
+            methods: vec!["ir-edc".into()],
+            acceptable: Some(true),
+            short_bands_hz: Vec::new(),
+        }
     }
 
     /// 从产物的极点汇总（只有 T60；用于"产物自检"而不必重跑仿真）。
@@ -135,18 +152,30 @@ impl BakeReport {
             r.note = format!("{}（⚠️ 产物无 band_summary，已降级）", r.note);
             return r;
         }
+        // 按频率对齐匹配 band_summary（5% 容差，避免 5 带/非标准带序按裸下标错位）
+        let match_summary = |i: usize, fc: f64| -> Option<&rart_core::bundle::BandSummary> {
+            b.poles
+                .band_summary
+                .iter()
+                .find(|s| s.band_hz.is_finite() && (s.band_hz - fc).abs() / fc.max(1.0) < 0.05)
+                .or_else(|| b.poles.band_summary.get(i))
+        };
         let bands = centers.iter().enumerate().map(|(i, &fc)| {
-            let s = b.poles.band_summary.get(i);
+            let s = match_summary(i, fc);
             BandMetric {
                 band_hz: fc,
-                t30_s: s.and_then(|s| s.t30_s).and_then(fin),
+                t30_s: s.and_then(|s| if s.record_short { None } else { s.t30_s }).and_then(fin),
                 edt_s: s.and_then(|s| s.edt_s).and_then(fin),
                 c50_db: None, c80_db: None, d50: None, ts_ms: None,
             }
         }).collect::<Vec<_>>();
-        let methods: Vec<&str> = b.poles.band_summary.iter().map(|s| s.method.as_str()).collect();
+        let methods: Vec<String> = b.poles.band_summary.iter().map(|s| s.method.clone()).collect();
         let short: Vec<usize> = b.poles.band_summary.iter().enumerate()
             .filter(|(_, s)| s.record_short).map(|(i, _)| i).collect();
+        let short_bands_hz: Vec<f64> = b.poles.band_summary.iter()
+            .filter(|s| s.record_short && s.band_hz.is_finite())
+            .map(|s| s.band_hz)
+            .collect();
         // ⚠️ `[判据抓到的真缺陷]` 这里原来只看 `method`，于是"口径是 EDC"就被判成
         // 「可用」——**哪怕该带的记录根本没到 −35 dB（`H6` 闸 ① 不通过）**。
         // 记录不足时 T30 是**拟合出来的假值**（SRIRACHA 125 Hz 曾因此偏 −32 %）。
@@ -161,6 +190,10 @@ impl BakeReport {
                 if acceptable { "可用" } else if !short.is_empty() { "⛔ 有频带记录不足（`H6` 闸），**不可用于验收**" } else { "⛔ 不与 ISO 3382-1 同口径，**不可用于验收**" },
                 short
             ),
+            convention: Some(format!("{conv}")),
+            methods,
+            acceptable: Some(acceptable),
+            short_bands_hz,
         }
     }
 
@@ -185,7 +218,7 @@ impl BakeReport {
             edt_s: None, c50_db: None, c80_db: None, d50: None, ts_ms: None,
         }).collect::<Vec<_>>();
         // 实际用到的方法（可能因缺 EDC 而降级）取多数带的结果，并逐带写清
-        let used: Vec<&str> = summary.iter().take(centers_hz.len()).map(|s| s.method.name()).collect();
+        let used: Vec<String> = summary.iter().take(centers_hz.len()).map(|s| s.method.name().to_string()).collect();
         let acceptable = summary.iter().take(centers_hz.len()).all(|s| s.acceptable());
         let count: Vec<usize> = summary.iter().take(centers_hz.len()).map(|s| s.count).collect();
         Self {
@@ -199,6 +232,10 @@ impl BakeReport {
                     "⛔ 该方法不与 ISO 3382-1 同口径，**不可用于验收**".to_string()
                 }
             ),
+            convention: Some(format!("{conv}")),
+            methods: used,
+            acceptable: Some(acceptable),
+            short_bands_hz: Vec::new(),
         }
     }
 }

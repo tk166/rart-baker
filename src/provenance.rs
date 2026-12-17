@@ -32,6 +32,10 @@ pub const TRACKED_ENV: &[(&str, &str)] = &[
     ("OMNI_LEGACY_VIS", "**切换可见性口径**（旧口径=patch 自身排除）"),
     ("OMNI_DOUBLE", "二阶衍射 max_pair 距离（默认 0=关闭）"),
     ("OMNI_DOUBLE_MODE", "二阶衍射算法（btm=二重积分；未设=级联）"),
+    // ── ART 可见性与补空列 ──
+    ("RART_VISIBILITY", "ART 可见性口径（intersect / union）"),
+    ("RART_FILL_EMPTY_DIFFUSE", "空列补漫射开关"),
+    ("RART_DUMP_RAYS", "ART 射线诊断导出路径"),
     // ── 求解器/后端 ──
     ("SACORE_SAMPLER", "ART 采样器选择"),
     ("ARPACK_LIB_DIR", "ARPACK 动态库目录（影响用哪个二进制库）"),
@@ -54,6 +58,7 @@ pub struct RunMeta {
     pub exe_size: Option<u64>,
     pub exe_mtime: Option<String>,
     pub git_rev: Option<String>,
+    pub core_git_rev: Option<String>,
     pub cwd: Option<String>,
 }
 
@@ -80,52 +85,97 @@ impl RunMeta {
             exe,
             exe_size,
             exe_mtime,
-            git_rev: git_rev(),
+            git_rev: option_env!("RART_BAKER_GIT_SHA").map(str::to_string),
+            core_git_rev: option_env!("RART_CORE_GIT_SHA").map(str::to_string),
             cwd: std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string()),
         }
     }
 
-    /// 生成 sidecar 的 JSON 文本（不依赖 serde，避免再拉一个依赖）。
+    /// 生成严格合法的 sidecar JSON 文本（使用 `serde_json`，杜绝 `"NaN"`/`"inf"` 写出非法 JSON）。
     pub fn to_json(&self, extra: &[(&str, String)]) -> String {
-        let mut o = String::from("{\n");
-        o.push_str(&format!("  \"tool\": {},\n", q(&self.argv.first().cloned().unwrap_or_default())));
-        o.push_str("  \"argv\": [\n");
-        for (i, a) in self.argv.iter().enumerate() {
-            o.push_str(&format!("    {}{}\n", q(a), if i + 1 < self.argv.len() { "," } else { "" }));
-        }
-        o.push_str("  ],\n");
-        o.push_str(&format!("  \"git_rev\": {},\n", opt(&self.git_rev)));
-        o.push_str(&format!("  \"cwd\": {},\n", opt(&self.cwd)));
-        o.push_str(&format!("  \"exe\": {},\n", opt(&self.exe)));
-        o.push_str(&format!("  \"exe_size\": {},\n",
-                            self.exe_size.map(|v| v.to_string()).unwrap_or("null".into())));
-        o.push_str(&format!("  \"exe_mtime\": {},\n", opt(&self.exe_mtime)));
-        o.push_str("  \"env\": {\n");
-        let mut first = true;
+        let mut env_obj = serde_json::Map::new();
         for (k, v) in &self.env {
             let desc = TRACKED_ENV.iter().find(|(n, _)| n == k).map(|(_, d)| *d).unwrap_or("");
-            if !first { o.push_str(",\n") }
-            first = false;
-            o.push_str(&format!("    {}: {{\"value\": {}, \"meaning\": {}}}", q(k), opt(v), q(desc)));
+            let mut entry = serde_json::Map::new();
+            entry.insert(
+                "value".into(),
+                match v {
+                    Some(s) => serde_json::Value::String(s.clone()),
+                    None => serde_json::Value::Null,
+                },
+            );
+            entry.insert("meaning".into(), serde_json::Value::String(desc.into()));
+            env_obj.insert(k.clone(), serde_json::Value::Object(entry));
         }
-        o.push_str("\n  }");
+
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "tool".into(),
+            serde_json::Value::String(self.argv.first().cloned().unwrap_or_default()),
+        );
+        root.insert(
+            "argv".into(),
+            serde_json::Value::Array(
+                self.argv.iter().cloned().map(serde_json::Value::String).collect(),
+            ),
+        );
+        root.insert(
+            "git_rev".into(),
+            self.git_rev.clone().map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+        root.insert(
+            "core_git_rev".into(),
+            self.core_git_rev.clone().map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+        root.insert(
+            "cwd".into(),
+            self.cwd.clone().map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+        root.insert(
+            "exe".into(),
+            self.exe.clone().map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+        root.insert(
+            "exe_size".into(),
+            self.exe_size.map_or(serde_json::Value::Null, |n| serde_json::Value::Number(n.into())),
+        );
+        root.insert(
+            "exe_mtime".into(),
+            self.exe_mtime.clone().map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+        root.insert("env".into(), serde_json::Value::Object(env_obj));
+
         if !extra.is_empty() {
-            o.push_str(",\n  \"result\": {\n");
-            for (i, (k, v)) in extra.iter().enumerate() {
-                // 纯数字/布尔直接写，其余当字符串。
-                // ⚠️ `[踩过]` `"290".parse::<f64>()` 成功 ⇒ 会把本意是标识符的 `n_taps` 写成数字。
-                // 约定：调用方要写数字就用**纯数字字符串**，且**不能有前导 0**（那是版本号/ID 的味道）。
-                let is_num = (v.parse::<f64>().is_ok()
-                              && !(v.len() > 1 && v.starts_with('0') && !v.starts_with("0.")))
-                             || v == "true" || v == "false";
-                o.push_str(&format!("    {}: {}{}\n", q(k),
-                                    if is_num { v.clone() } else { q(v) },
-                                    if i + 1 < extra.len() { "," } else { "" }));
+            let mut res_obj = serde_json::Map::new();
+            for (k, v) in extra {
+                let val = if v == "true" {
+                    serde_json::Value::Bool(true)
+                } else if v == "false" {
+                    serde_json::Value::Bool(false)
+                } else if !(v.len() > 1 && v.starts_with('0') && !v.starts_with("0.")) {
+                    if let Ok(i) = v.parse::<i64>() {
+                        serde_json::Value::Number(i.into())
+                    } else if let Ok(f) = v.parse::<f64>() {
+                        if f.is_finite() {
+                            serde_json::Number::from_f64(f)
+                                .map(serde_json::Value::Number)
+                                .unwrap_or_else(|| serde_json::Value::String(v.clone()))
+                        } else {
+                            // NaN / Inf 必须序列化为字符串，不可输出非法 JSON
+                            serde_json::Value::String(v.clone())
+                        }
+                    } else {
+                        serde_json::Value::String(v.clone())
+                    }
+                } else {
+                    serde_json::Value::String(v.clone())
+                };
+                res_obj.insert((*k).to_string(), val);
             }
-            o.push_str("  }");
+            root.insert("result".into(), serde_json::Value::Object(res_obj));
         }
-        o.push_str("\n}\n");
-        o
+
+        serde_json::to_string_pretty(&serde_json::Value::Object(root)).unwrap_or_else(|_| "{}".into()) + "\n"
     }
 
     /// 写出 `<out>.meta.json`，返回路径。
@@ -143,46 +193,11 @@ impl RunMeta {
     }
 }
 
-fn q(s: &str) -> String {
-    let mut o = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
-fn opt(s: &Option<String>) -> String { s.as_deref().map(q).unwrap_or_else(|| "null".into()) }
-
 fn fmt_time(t: std::time::SystemTime) -> String {
     // 无 chrono ⇒ 用 epoch 秒（机器可读就够）
     match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => format!("epoch:{}.{:03}", d.as_secs(), d.subsec_millis()),
         Err(_) => "unknown".into(),
-    }
-}
-
-fn git_rev() -> Option<String> {
-    // 从当前目录向上找 .git（不引依赖）
-    let mut d = std::env::current_dir().ok()?;
-    loop {
-        if d.join(".git").exists() {
-            let out = std::process::Command::new("git")
-                .arg("-C").arg(&d).args(["rev-parse", "--short", "HEAD"])
-                .output().ok()?;
-            if out.status.success() {
-                return Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
-            }
-            return None;
-        }
-        if !d.pop() { return None }
     }
 }
 
@@ -194,15 +209,20 @@ mod tests {
     fn json_is_parseable_and_lists_unset_vars() {
         std::env::remove_var("OMNI_WIN_MS");
         let m = RunMeta::capture();
-        // ⚠️ `"290"` 是表单：它会被写成数字 290（见 to_json 的约定）。所以测试里用 `n_taps_x`
-        //    并把字符串包成引号形式来验证"非数字走字符串"。
-        let j = m.to_json(&[("fs", "44100".into()), ("n_taps_x", "290a".into())]);
-        assert!(j.contains("\"OMNI_WIN_MS\": {\"value\": null"), "未设置的变量必须以 null 出现");
-        assert!(j.contains("\"fs\": 44100"), "纯数字不能加引号");
-        assert!(j.contains("\"n_taps_x\": \"290a\""), "非纯数字必须当字符串");
-        // 括号/引号配平（没有 serde 时的最低限度结构检查）
-        assert_eq!(j.matches('{').count(), j.matches('}').count());
-        assert_eq!(j.matches('[').count(), j.matches(']').count());
+        let j = m.to_json(&[
+            ("fs", "44100".into()),
+            ("n_taps_x", "290a".into()),
+            ("bad_float", "NaN".into()),
+            ("inf_val", "inf".into()),
+        ]);
+        let parsed: serde_json::Value = serde_json::from_str(&j).expect("provenance JSON 必须合法可解析");
+        assert!(parsed["env"]["OMNI_WIN_MS"]["value"].is_null(), "未设置的变量必须以 null 出现");
+        assert_eq!(parsed["result"]["fs"], serde_json::json!(44100));
+        assert_eq!(parsed["result"]["n_taps_x"], serde_json::json!("290a"));
+        assert_eq!(parsed["result"]["bad_float"], serde_json::json!("NaN"));
+        assert_eq!(parsed["result"]["inf_val"], serde_json::json!("inf"));
+        assert!(parsed["git_rev"].is_string(), "应注入编译期 RART_BAKER_GIT_SHA");
+        assert!(parsed["core_git_rev"].is_string(), "应注入编译期 RART_CORE_GIT_SHA");
     }
 
     #[test]
@@ -211,15 +231,7 @@ mod tests {
         let p = Path::new("/tmp/x/out.wav");
         let mut want = p.to_path_buf();
         want.set_file_name("out.wav.meta.json");
-        // 不真写文件，只验证命名
         assert_eq!(want.file_name().unwrap(), "out.wav.meta.json");
         assert_eq!(m.env.len(), TRACKED_ENV.len());
-    }
-
-    #[test]
-    fn escaped_values_stay_valid() {
-        let s = q("a\"b\\c\nd");
-        assert!(s.starts_with('"') && s.ends_with('"'));
-        assert!(s.contains("\\\"") && s.contains("\\\\") && s.contains("\\n"));
     }
 }
