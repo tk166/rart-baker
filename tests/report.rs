@@ -83,6 +83,7 @@ fn empty_bundle() -> rart_core::bundle::Bundle {
         materials: Materials { band_centers_hz: Vec::new(), materials: Default::default() },
         poles: Poles::default(),
         kernels: None,
+        fem_modes: None,
         topology: Topology { open_edges: 0, nonmanifold_edges: 0, degenerate_triangles: 0,
                              surface_m2: 0.0, volume_m3: 0.0, normals_inward: true,
                              mean_absorption: Vec::new() },

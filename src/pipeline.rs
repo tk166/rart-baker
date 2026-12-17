@@ -544,6 +544,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
             paths: Some(table),
         },
         kernels: None,
+        fem_modes: None,
         topology: rart_core::bundle::Topology {
             open_edges: rart_core::prep::repair::count_open_edges(&mesh),
             nonmanifold_edges: rart_core::prep::repair::count_nonmanifold_edges(&mesh),

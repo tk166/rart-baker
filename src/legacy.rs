@@ -217,6 +217,7 @@ fn cmd_from_raves(args: &[String]) -> rart_core::Result<()> {
         materials,
         poles: Poles { modes, modes_per_band, band_summary: Vec::new(), paths: Some(table) },
         kernels: None,
+        fem_modes: None,
         topology: topo,
     };
     bundle.write(out)?;
@@ -1029,6 +1030,7 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
             paths: Some(table),
         },
         kernels: None,
+        fem_modes: None,
         topology: rart_core::bundle::Topology {
             open_edges: rart_core::prep::repair::count_open_edges(&mesh),
             nonmanifold_edges: rart_core::prep::repair::count_nonmanifold_edges(&mesh),

@@ -86,6 +86,7 @@ fn synthetic_bundle(with_summary: bool, record_short_b0: bool) -> Bundle {
             paths: None,
         },
         kernels: None,
+        fem_modes: None,
         topology: Topology {
             open_edges: 0,
             nonmanifold_edges: 0,
