@@ -152,13 +152,22 @@ impl BakeReport {
             r.note = format!("{}（⚠️ 产物无 band_summary，已降级）", r.note);
             return r;
         }
-        // 按频率对齐匹配 band_summary（5% 容差，避免 5 带/非标准带序按裸下标错位）
+        // 按频率对齐匹配 band_summary（5% 容差，避免 5 带/非标准带序按裸下标错位；
+        // 仅当 band_summary 完全不含任何有限正频率时才允许旧产物下标回退，`REV-P1-7 ③`）
+        let has_valid_hz = b
+            .poles
+            .band_summary
+            .iter()
+            .any(|s| s.band_hz.is_finite() && s.band_hz > 0.0);
         let match_summary = |i: usize, fc: f64| -> Option<&rart_core::bundle::BandSummary> {
-            b.poles
-                .band_summary
-                .iter()
-                .find(|s| s.band_hz.is_finite() && (s.band_hz - fc).abs() / fc.max(1.0) < 0.05)
-                .or_else(|| b.poles.band_summary.get(i))
+            if has_valid_hz {
+                b.poles
+                    .band_summary
+                    .iter()
+                    .find(|s| s.band_hz.is_finite() && (s.band_hz - fc).abs() / fc.max(1.0) < 0.05)
+            } else {
+                b.poles.band_summary.get(i)
+            }
         };
         let bands = centers.iter().enumerate().map(|(i, &fc)| {
             let s = match_summary(i, fc);
@@ -237,5 +246,76 @@ impl BakeReport {
             acceptable: Some(acceptable),
             short_bands_hz: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rart_core::bundle::{BandSummary, Bundle, Geometry, Manifest, Materials, Poles, Topology, FORMAT_VERSION};
+
+    #[test]
+    fn from_bundle_missing_125hz_does_not_mismap_250hz() {
+        let b = Bundle {
+            manifest: Manifest {
+                version: FORMAT_VERSION,
+                created_at: "test".into(),
+                generator: "report_test".into(),
+                files: Default::default(),
+                recipe: Default::default(),
+            },
+            geometry: Geometry {
+                vertices: vec![],
+                triangles: vec![],
+                normals: vec![],
+                patch_ids: vec![],
+                material_ids: vec![],
+            },
+            materials: Materials {
+                band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+                materials: Default::default(),
+            },
+            poles: Poles {
+                modes: vec![],
+                modes_per_band: Default::default(),
+                // 仅含 5 带（缺 125 Hz）
+                band_summary: [250.0, 500.0, 1000.0, 2000.0, 4000.0]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &f)| BandSummary {
+                        band_hz: f,
+                        method: "edc".into(),
+                        count: 2,
+                        t30_s: Some(1.0 + 0.1 * i as f64),
+                        t20_s: Some(1.0 + 0.1 * i as f64),
+                        edt_s: None,
+                        fit_rms_db: Some(0.1),
+                        record_short: false,
+                        tail_db: Some(-60.0),
+                    })
+                    .collect(),
+                paths: None,
+            },
+            kernels: None,
+            fem_modes: None,
+            topology: Topology {
+                open_edges: 0,
+                nonmanifold_edges: 0,
+                degenerate_triangles: 0,
+                surface_m2: 1.0,
+                volume_m3: 1.0,
+                normals_inward: true,
+                mean_absorption: vec![],
+            },
+        };
+        let rep = BakeReport::from_bundle(&b);
+        assert_eq!(rep.bands.len(), 6);
+        assert!(
+            rep.bands[0].t30_s.is_none(),
+            "缺 125 Hz 时不得把 250 Hz 错映射到 125 Hz，实得 {:?}",
+            rep.bands[0].t30_s
+        );
+        assert_eq!(rep.bands[1].t30_s, Some(1.0));
+        assert_eq!(rep.bands[5].t30_s, Some(1.4));
     }
 }

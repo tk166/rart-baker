@@ -349,7 +349,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
             format!("预检不通过 `{}`：{}", e.check, e.detail),
         ));
     }
-    let inward = mesh.check_normals_inward();
+    let inward = mesh.check_normals_inward_per_component();
     if !inward.is_inward() {
         return Err(BakerError::new(
             Stage::Prep,
@@ -504,7 +504,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     }
 
     let geometry = mesh.to_bundle_geometry();
-    let geom_hash = format!("{:016x}", geometry_fingerprint(&geometry));
+    // 与 Bundle::write 的 patches.bin FNV-1a-64 同源，消除双口径哈希漂移（`REV-P1-7`）
+    let geom_hash = geometry.geom_hash();
     let volume_m3 = mesh.volume().abs();
     let surface_m2 = mesh.surface_area();
     let mut recipe = rart_core::bundle::Recipe::default();
@@ -588,29 +589,6 @@ fn now_unix_s() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("{secs}")
-}
-
-fn geometry_fingerprint(g: &rart_core::bundle::Geometry) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    };
-    for &v in &g.vertices {
-        mix(&v.to_le_bytes());
-    }
-    for &t in &g.triangles {
-        mix(&t.to_le_bytes());
-    }
-    for &p in &g.patch_ids {
-        mix(&p.to_le_bytes());
-    }
-    for &m in &g.material_ids {
-        mix(&m.to_le_bytes());
-    }
-    h
 }
 
 fn write_art_work_dir(
@@ -759,19 +737,26 @@ pub fn t60_vs_analytic_full(
     // ⚠️⚠️ `[S0-C / C-L1 / B-P0-1]` 优先复用产物内已烘焙的 `band_summary`（EDC 结果），
     // 避免 `t60_vs_analytic_with` 传入 `edc_fn = None` 时静默退化为 `SlowestPole`；
     // 当 `record_short == true` 时显式把 `t30` 置 `None`，遵守 H6 闸不放行不可信拟合。
+    let has_valid_hz = b
+        .poles
+        .band_summary
+        .iter()
+        .any(|s| s.band_hz.is_finite() && s.band_hz > 0.0);
     let bundled_edc = |band: usize| -> Option<rart_core::modart::edc::EdcResult> {
         if b.poles.band_summary.is_empty() {
             return None;
         }
         let fc = centers.get(band).copied();
-        let entry = fc
-            .and_then(|f| {
+        let entry = if has_valid_hz {
+            fc.and_then(|f| {
                 b.poles
                     .band_summary
                     .iter()
                     .find(|s| s.band_hz.is_finite() && (s.band_hz - f).abs() / f.max(1.0) < 0.05)
-            })
-            .or_else(|| b.poles.band_summary.get(band))?;
+            })?
+        } else {
+            b.poles.band_summary.get(band)?
+        };
         Some(rart_core::modart::edc::EdcResult {
             energy: Vec::new(),
             t20: if entry.record_short { None } else { entry.t20_s },

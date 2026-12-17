@@ -79,7 +79,8 @@ pub fn check(mesh: &Mesh, mats: &Materials, o: &Opts) -> Report {
     }
 
     // ── ② 法向朝向：朝外时 ART 会算错（REF01：T60 从 282 s 掉到 0.085 s）
-    let rep = mesh.check_normals_inward();
+    // 采用逐连通分量拓扑判据（闭合壳有符号体积 + 射线奇偶嵌套深度 + 开放薄片免判，`REV-P1-5`）
+    let rep = mesh.check_normals_inward_per_component();
     if !rep.is_inward() {
         r.push("normals-inward", Severity::Error,
                format!("法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 的辐射度方向会反",

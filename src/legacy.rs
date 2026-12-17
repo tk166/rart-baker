@@ -98,20 +98,17 @@ fn cmd_inspect(path: Option<&str>) -> rart_core::Result<()> {
     println!("  包围盒 x[{:.3},{:.3}] y[{:.3},{:.3}] z[{:.3},{:.3}]",
              lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
     println!("  表面积 {:.3} m²", mesh.surface_area());
-    println!("  法向(全局质心)：朝内 {} 朝外 {} 退化 {}{}",
-             report.inward, report.outward, report.degenerate,
-             if n_comp > 1 { "   ← 多分量时此判据不可靠" } else { "" });
-    if n_comp > 1 {
-        println!("  法向(逐分量)  ：朝内 {} 朝外 {} 退化 {}   ← 以此为准",
-                 per.inward, per.outward, per.degenerate);
-    }
+    println!("  法向(全局质心)：朝内 {} 朝外 {} 退化 {}   ← 仅供参考（非凸/多分量时不可靠）",
+             report.inward, report.outward, report.degenerate);
+    println!("  法向(逐分量拓扑)：朝内 {} 朝外 {} 退化 {}   ← 以此为准",
+             per.inward, per.outward, per.degenerate);
     println!("  开放边 {}  非流形边 {}  重复三角形 {}",
              rart_core::prep::repair::count_open_edges(&mesh),
              rart_core::prep::repair::count_nonmanifold_edges(&mesh),
              rart_core::prep::repair::count_duplicate_triangles(&mesh));
 
     // ⚠️ 法向朝外是最贵的错：ART 可见性单向，反了 T60 差 3300 倍
-    let ok_inward = if n_comp > 1 { per.is_inward() } else { report.is_inward() };
+    let ok_inward = per.is_inward();
     if !ok_inward {
         println!("\n❌ **法向多数朝外** —— ART 会算出完全错误的结果（T60 可能差几千倍）");
         println!("   修法：sabake repair 会自动翻转，或手工修正网格绕序");
@@ -196,7 +193,7 @@ fn cmd_from_raves(args: &[String]) -> rart_core::Result<()> {
         degenerate_triangles: 0,
         surface_m2: mesh.surface_area(),
         volume_m3: mesh.volume().abs(),
-        normals_inward: mesh.check_normals_inward().is_inward(),
+        normals_inward: mesh.check_normals_inward_per_component().is_inward(),
         mean_absorption: vec![],
     };
     let mut recipe = Recipe::default();
@@ -1040,7 +1037,7 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
             // 下游一切"逐带 T60 / 电平 / Sabine/Eyring 对拍"都只能算 0，
             // 而且**不报错**（0 是个合法数字）。朝内法向会让有符号体积为负 ⇒ 取绝对值。
             volume_m3: mesh.volume().abs(),
-            normals_inward: mesh.check_normals_inward().is_inward(),
+            normals_inward: mesh.check_normals_inward_per_component().is_inward(),
             mean_absorption: vec![],
         },
     };
@@ -1122,7 +1119,7 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     println!("=== 自研 ART ===");
     println!("  几何 {} 三角形  {} patch  面积 {:.2} m²",
              mesh.num_triangles(), mesh.num_patches(), mesh.surface_area());
-    let inward = mesh.check_normals_inward();
+    let inward = mesh.check_normals_inward_per_component();
     if !inward.is_inward() {
         return Err(format!("法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 会算错",
                            inward.inward, inward.outward));
@@ -1391,7 +1388,7 @@ fn cmd_integrate(args: &[String]) -> rart_core::Result<()> {
              mesh.num_triangles(), mesh.num_patches(), mesh.surface_area());
     println!("  采样 {points} 点/m²  {rays} 射线/半球");
 
-    let inward = mesh.check_normals_inward();
+    let inward = mesh.check_normals_inward_per_component();
     if !inward.is_inward() {
         return Err(format!(
             "法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 会算错\n\

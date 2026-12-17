@@ -72,6 +72,14 @@ fn git_sha(repo: &Path) -> String {
     let head = repo.join(".git/HEAD");
     if head.exists() {
         println!("cargo:rerun-if-changed={}", head.display());
+        if let Ok(content) = std::fs::read_to_string(&head) {
+            if let Some(ref_path) = content.trim().strip_prefix("ref: ") {
+                let ref_file = repo.join(".git").join(ref_path);
+                if ref_file.exists() {
+                    println!("cargo:rerun-if-changed={}", ref_file.display());
+                }
+            }
+        }
     }
     let out = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
