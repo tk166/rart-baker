@@ -63,3 +63,7 @@ let rep = BakeReport::from_ir(&ir, 48000.0, &rart_baker::DEFAULT_BANDS_HZ);
 ```
 rart-baker → rart-core（现在是 path 依赖；等 core 有远端后改 submodule + tag）
 ```
+
+## 许可证（License）
+
+本项目采用 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 强传染性开源协议发布，详见 [LICENSE](LICENSE)。任何分发或基于本项目的衍生作品均须遵循 GPL-3.0 条款公开相应源代码。

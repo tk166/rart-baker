@@ -2,6 +2,8 @@
 name = "rart-baker"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/tk166/rart-baker"
 description = "RART Baker —— 空间音频离线烘焙：几何预处理 / ART / MoD-ART / 指标报告 / 产物打包"
 readme = "README.md"
 publish = false
