@@ -1,69 +1,79 @@
 # rart-baker
 
-> 📄 **文档不放在本仓**：架构、验收标准、排查记录统一在
-> `/Users/tkalpha/prj/261204-space-audio/doc/`（demo 工程）。
-> 本仓只放干净的代码；临时产物/数据集在 `/Users/tkalpha/prj/261208-sa-temp/`。
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**RART Baker** —— 空间音频**离线烘焙**：几何预处理 → ART → MoD-ART → 指标报告 → `.sabundle`。
+**RART Baker** is the offline room acoustics baking CLI and Rust library in the RART ecosystem. It transforms 3D architectural meshes (`.obj`) and frequency-dependent surface absorption/scattering tables (`.csv`) into validated, portable `.sabundle` v1.1 acoustic assets ready for real-time rendering in **[rart-spatial-renderer](https://github.com/tk166/rart-spatial-renderer)**.
 
-架构见 `rart-core/doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md`。
+Built on **[rart-core](https://github.com/tk166/rart-core)** (`room` + `metrics` features only — the default production build never pulls renderer, HRTF, or head-tracking code).
 
-## 现状（M2 骨架）
+## What It Includes
 
-| 能力 | 状态 |
-|---|---|
-| 老 CLI 的 16 个子命令（`inspect` / `repair` / `art` / `modart` / `bake` / `verify` / `early` …）| ✅ **整块移植复用**（`src/legacy.rs`，零逻辑改动）|
-| **产物门禁** `gate` | ✅ 新增，7 条判据（`pipeline.rs`）|
-| **指标报告** `report` | ✅ 新增，ISO 3382-1 主体（`report.rs`）|
-| 建模 GUI / 3D 预览 | ❌ 未做（`PLAN21 §3.2`，M4）|
-| 一键流水线（`cmd_*` 拆成 `pipeline` 步骤）| ❌ 待做（现在是整块 CLI）|
+- **Production Baking CLI (`rart-baker`, 12 subcommands)**:
+  - `build` — typed end-to-end in-memory pipeline: preflight → ART → MoD-ART/EDC → `.sabundle` → QA gates → ISO 3382-1 report
+  - `inspect`, `repair`, `dedupe`, `cavity` — mesh geometry hygiene, vertex welding, coplanar clustering, and topological per-component inward-normal checks (closed-shell signed volume + 3-ray parity nesting depth for rooms with interior obstacles/suspended panels)
+  - `art`, `modart`, `bake`, `from-raves` — standalone ART form-factor integration, sparse state-space pole/EDC extraction, and bundle packaging
+  - `gate`, `report`, `stages` — 7-check bundle QA gatekeeper and structured ISO 3382-1 JSON/text reports (`BakeReport`)
+- **Research & Benchmark Suite (`rart-eval`, `--features eval`)**:
+  - Separate binary gated behind `--features eval` for reference-scene verification (BRAS CR2–CR4 / RS1–RS6, SRIRACHA SR/SRA), diffraction/ray-tracing comparisons, and analytic cross-checks.
+- **Library API for GUI / CI Integration**:
+  - `rart_baker::pipeline::build` (typed in-memory baking without temp directory glue)
+  - `rart_baker::preflight::check` (structured geometry, patch-resolution, and material checks)
+  - `rart_baker::{check_bundle, BakeReport}` (programmatic QA & ISO 3382-1 reporting)
 
-## 用法
+## How to Use
+
+### Build
 
 ```bash
-rart-baker stages                     # 打印流水线 8 个阶段
-rart-baker --help                     # 老 CLI 的 16 个子命令
-rart-baker gate   <bundle_dir>        # 出库前门禁（7 条判据）
-rart-baker report <bundle_dir>        # 指标报告 → 同时写 <bundle_dir>/report.json
-rart-baker report <bundle_dir> --ir ir.json --fs 48000   # 用实测 IR 算全套指标
+# Default production baker only (rart-baker)
+cargo build --release
+
+# Include research & evaluation suite (rart-baker + rart-eval)
+cargo build --release --features eval
+
+# Run test suite
+cargo test
 ```
 
-## 两道门（新增的、可被 GUI/CI 直接调用的库函数）
+> If `rart-core` is located outside the default sibling path `../261211-rart-core`, set `RART_CORE_DIR=/path/to/rart-core` (and optionally `ARPACK_LIB_DIR` / `SUPERLU_LIB_DIR`) before building.
+
+### Quick-Start CLI Examples
+
+```bash
+# 1. Inspect mesh topology & inward normals (supports non-convex rooms & interior obstacles)
+rart-baker inspect room.obj
+
+# 2. One-shot production bake to .sabundle v1.1 (with explicit measured air conditions)
+rart-baker build room.obj --materials mats.csv -o room.sabundle \
+  --points 4 --rays 128 --temperature 20.0 --humidity 50.0
+
+# 3. Run 7-rule QA gates on an existing bundle
+rart-baker gate room.sabundle
+
+# 4. Generate ISO 3382-1 report (from bundle EDC summary or measured/rendered IR)
+rart-baker report room.sabundle
+rart-baker report room.sabundle --ir ir.json --fs 48000
+```
+
+### Rust Library Usage
 
 ```rust
 use rart_baker::{check_bundle, BakeReport};
+use rart_core::bundle::Bundle;
 
-let b = rart_core::bundle::Bundle::read(dir)?;
-let v = check_bundle(&b);           // 7 条判据，Errors / Warnings 分开
-assert!(v.ok());
+let bundle = Bundle::read("room.sabundle")?;
+let verdict = check_bundle(&bundle);
+assert!(verdict.ok());
 
-let rep = BakeReport::from_ir(&ir, 48000.0, &rart_baker::DEFAULT_BANDS_HZ);
+let report = BakeReport::from_bundle(&bundle);
+println!("{}", serde_json::to_string_pretty(&report)?);
 ```
 
-| 判据 | 级别 | 为什么 |
-|---|---|---|
-| `poles-on-unit-circle` | **Error** | `\|λ\|≥1 ⟺ T60≤0` ⇒ 能量不灭 |
-| `eigenvector-shape` | **Error** | RAC 按下标取值，不等长是**静默算错** |
-| `coefficients-in-range` | **Error** | α / s 必须在 [0,1] |
-| `material-index` | **Error** | 逐面材质下标越界 |
-| `format-major` | **Error** | 产物 major 不符直接拒 |
-| `normals-inward` | ⚠️ Warn | 判定用"指向质心投票"，**非凸房间会误判** |
-| `mesh-closed` | ⚠️ Warn | 开放边会漏能量，但薄壳模型是合法用法 |
+## Ecosystem
 
-## 构建注意
+- **[rart-core](https://github.com/tk166/rart-core)** — shared acoustics & DSP core library
+- **[rart-spatial-renderer](https://github.com/tk166/rart-spatial-renderer)** — real-time binaural renderer & head-tracking host
 
-⚠️ `build.rs` 必须给本 crate 的产物加 **rpath**。原因：`rart-core` 给 `libarpack_bundle.dylib` /
-`libsuperlu.dylib` 加的 `-Wl,-rpath` **不会传给下游**（`rustc-link-arg` 是包内的，`rustc-link-search` 才传播）。
-不写就会「链接成功、一运行 `dyld: Library not loaded` → SIGABRT」。
+## License
 
-找不到 `rart-core` 源码树时可用 `RART_CORE_DIR` 指定。
-
-## 依赖关系
-
-```
-rart-baker → rart-core（现在是 path 依赖；等 core 有远端后改 submodule + tag）
-```
-
-## 许可证（License）
-
-本项目采用 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 强传染性开源协议发布，详见 [LICENSE](LICENSE)。任何分发或基于本项目的衍生作品均须遵循 GPL-3.0 条款公开相应源代码。
+Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for the full text. Any distribution or derivative work must be released under the terms of GPL-3.0.
