@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 fn main() {
-    // RAC 动态库：环境变量优先，否则用老仓的构建产物（oracle 只在本机做对拍用）
+    // RAC 动态库：环境变量优先，其次按工作区相对路径查找（零个人绝对路径硬编码）
     let rac = std::env::var("RAC_LIB_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from("/Users/tkalpha/prj/261204-space-audio/studio/tools/rac/dist")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../261204-space-audio/studio/tools/rac/dist")
     });
     println!("cargo:rerun-if-env-changed=RAC_LIB_DIR");
     println!("cargo:rerun-if-env-changed=RART_CORE_DIR");

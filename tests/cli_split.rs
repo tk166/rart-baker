@@ -40,6 +40,7 @@ fn rart_baker_help_lists_only_12_production_commands() {
     assert_eq!(listed.len(), BAKER_CMDS.len(), "expected exactly 12 commands, got {listed:?}");
 }
 
+#[cfg(feature = "eval")]
 #[test]
 fn rart_eval_help_lists_only_13_eval_commands() {
     let out = Command::new(env!("CARGO_BIN_EXE_rart-eval"))
@@ -68,11 +69,14 @@ fn cross_invocation_returns_exit_2_with_migration_hint() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("rart-eval"), "expected migration hint to rart-eval, got: {stderr}");
 
-    let out2 = Command::new(env!("CARGO_BIN_EXE_rart-eval"))
-        .arg("build")
-        .output()
-        .expect("run rart-eval build");
-    assert_eq!(out2.status.code(), Some(2));
-    let stderr2 = String::from_utf8_lossy(&out2.stderr);
-    assert!(stderr2.contains("rart-baker"), "expected migration hint to rart-baker, got: {stderr2}");
+    #[cfg(feature = "eval")]
+    {
+        let out2 = Command::new(env!("CARGO_BIN_EXE_rart-eval"))
+            .arg("build")
+            .output()
+            .expect("run rart-eval build");
+        assert_eq!(out2.status.code(), Some(2));
+        let stderr2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(stderr2.contains("rart-baker"), "expected migration hint to rart-baker, got: {stderr2}");
+    }
 }

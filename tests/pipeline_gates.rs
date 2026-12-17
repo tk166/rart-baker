@@ -139,3 +139,95 @@ fn t60_vs_analytic_uses_band_summary_and_respects_record_short_and_air() {
         rows_humid[5].t60_eyring
     );
 }
+
+/// Phase C 门禁：端到端纯内存类型化 `pipeline::build`（不经 `run_cli`、不写中间 `.mtx`），
+/// 在合成鞋盒网格上产出合法 v1.1 `.sabundle`（含 `band_summary`、空气参数 Recipe、geom_hash）。
+#[test]
+fn typed_pipeline_build_end_to_end_shoebox() {
+    let base = std::env::temp_dir().join(format!(
+        "rart_baker_typed_build_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 6x5x3 m 内向法向鞋盒（6 个平面 = 12 个三角形，6 个 patch）
+    let obj = "\
+v 0 0 0
+v 6 0 0
+v 6 5 0
+v 0 5 0
+v 0 0 3
+v 6 0 3
+v 6 5 3
+v 0 5 3
+usemtl Patch_1_Mat_wall
+f 1 2 3
+f 1 3 4
+usemtl Patch_2_Mat_wall
+f 5 7 6
+f 5 8 7
+usemtl Patch_3_Mat_wall
+f 1 6 2
+f 1 5 6
+usemtl Patch_4_Mat_wall
+f 4 3 7
+f 4 7 8
+usemtl Patch_5_Mat_wall
+f 1 4 8
+f 1 8 5
+usemtl Patch_6_Mat_wall
+f 2 6 7
+f 2 7 3
+";
+    let csv = "\
+Frequencies,125,250,500,1000,2000,4000
+wall,0.20,0.20,0.22,0.25,0.28,0.30
+wall,0.50,0.50,0.50,0.50,0.50,0.50
+";
+    let obj_path = base.join("shoebox.obj");
+    let csv_path = base.join("materials.csv");
+    let out_dir = base.join("out.sabundle");
+    std::fs::write(&obj_path, obj).unwrap();
+    std::fs::write(&csv_path, csv).unwrap();
+
+    let air = AirParams {
+        temperature_c: 21.5,
+        relative_humidity_pct: 40.0,
+        pressure_kpa: 101.325,
+        band_eval: BandFreqEval::Center,
+    };
+    let opts = rart_baker::BuildOpts {
+        mesh: obj_path,
+        materials_csv: csv_path,
+        out: out_dir.clone(),
+        work: std::path::PathBuf::new(), // 空路径 => 全程纯内存零中间盘 I/O
+        points: 2.0,
+        rays: 64,
+        nev: 4,
+        fs: 1000.0,
+        short_delay: "clamp".into(),
+        air,
+    };
+
+    let outcome = rart_baker::build(&opts).expect("typed pipeline::build 应成功");
+    assert!(outcome.verdict.ok(), "产物门禁应通过: {:?}", outcome.verdict);
+    assert_eq!(outcome.bundle.manifest.version, rart_core::bundle::FORMAT_VERSION);
+    assert!(outcome.bundle.manifest.generator.starts_with("rart-baker"));
+    assert_eq!(outcome.bundle.manifest.recipe.air_temperature_c, Some(21.5));
+    assert_eq!(outcome.bundle.manifest.recipe.air_humidity_pct, Some(40.0));
+    assert_eq!(outcome.bundle.manifest.recipe.air_band_eval.as_deref(), Some("center"));
+    assert!(outcome.bundle.manifest.recipe.geom_hash.is_some());
+    assert_eq!(outcome.bundle.poles.band_summary.len(), 6);
+    assert!(
+        outcome.bundle.poles.band_summary.iter().all(|s| s.method == "edc"),
+        "每带都必须记录 edc 汇总"
+    );
+    // T60 应在合理范围（V=90, S=126, α≈0.20..0.30 => Eyring ~0.4..0.6s）
+    for row in &outcome.t60 {
+        assert!(row.t60_modal.is_finite() && row.t60_modal > 0.15 && row.t60_modal < 1.5,
+                "频段 {} Hz T60 异常: {:?}", row.band_hz, row);
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

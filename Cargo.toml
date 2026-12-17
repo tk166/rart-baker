@@ -13,10 +13,17 @@ path = "src/main.rs"
 [[bin]]
 name = "rart-eval"
 path = "src/bin/rart_eval.rs"
+required-features = ["eval"]
+
+[features]
+# 默认只构建纯生产烘焙链路（rart-baker），绝不拉取 render / hrtf / pose / runtime / verify 或评测模块
+default = []
+# 评测、仿真与科研对拍套件（启用 rart-eval 二进制与完整 rart-core/full）
+eval = ["rart-core/full"]
 
 [dependencies]
 # ⚠️ 现在是 **path 依赖**：三个仓都还没有远端，submodule 无从谈起。
 #    等 `rart-core` 推上远端后，改成 `git submodule` + tag 固定（`PLAN21 §1.1`）。
-rart-core = { path = "../261211-rart-core", features = ["full"] }
+rart-core = { path = "../261211-rart-core", default-features = false, features = ["room", "metrics"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

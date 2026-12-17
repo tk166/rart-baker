@@ -211,7 +211,7 @@ impl BakeReport {
             .iter()
             .filter_map(|m| (m.band as usize).checked_sub(1).map(|bi| (bi, m.t60)))
             .collect();
-        let summary = rart_core::late::band_t60_summary(&pairs, conv.t60_summary(), edc_fn);
+        let summary = rart_core::room::late_summary::band_t60_summary(&pairs, conv.t60_summary(), edc_fn);
         let bands = centers_hz.iter().enumerate().map(|(b, &fc)| BandMetric {
             band_hz: fc,
             t30_s: summary.get(b).and_then(|s| fin(s.t60)),

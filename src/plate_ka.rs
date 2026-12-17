@@ -51,7 +51,7 @@ use rart_core::room::absorption::{Absorber, N_BANDS};
 use std::f64::consts::PI;
 
 /// 6 个倍频程中心（与 `rart-core` 一致）
-pub const CENTERS: [f64; N_BANDS] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+pub const CENTERS: [f64; N_BANDS] = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
@@ -248,7 +248,7 @@ mod tests {
         let c = 343.0;
         let (src, rcv) = ([0.0, 0.0, 2.0], [0.0, 0.0, 3.0]);   // 正入射，总路程 5 m
         let ab = Absorber::new(vec!["mdf".into()], vec![[0.02; N_BANDS]]);
-        let mut m = plate_mesh(30.0, 30.0, 0.0);               // 60 m × 60 m
+        let m = plate_mesh(30.0, 30.0, 0.0);               // 60 m × 60 m
         let gs = plane_groups(&m, 0.5, 1e-3);
         let (acc, np) = plate_ka_field(&m, &gs[0], src, rcv, &ab, c).expect("KA 应有结果");
         println!("无限板：{np} 个采样点");

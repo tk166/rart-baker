@@ -101,7 +101,7 @@ pub fn simulate_dir_order_skip(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     order: u8, node_budget: usize, fresnel_edge: bool, skip_groups: &[usize],
 ) -> OmniIr {
-    let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let _n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let groups = early::plane_groups(mesh, 0.5, 1e-3);
     let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol: 1e-3 };
     // BVH 建一次、查多次（建树是毫秒级）
@@ -503,7 +503,7 @@ fn chain_feasible(
 
 /// 一个"待叠加"的到达：延迟 + 逐带（幅值, 相位）。
 #[derive(Clone, Copy)]
-struct Arrival {
+pub struct Arrival {
     d: f64,
     amp: [f64; N_BANDS],
     ph: [f64; N_BANDS],
@@ -512,7 +512,7 @@ struct Arrival {
     coherent: bool,
 }
 
-const CENTERS: [f64; N_BANDS] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+const CENTERS: [f64; N_BANDS] = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
 
 /// **相干叠加**：把落在同一时间窗内的到达按复数相加，再取模。
 ///
@@ -910,7 +910,7 @@ pub fn simulate_dir_diff_general(
     } else if dpair > 0.0 {
         let dbl = edges::diffraction_paths_double(&occ, &ed, src, rcv, min_excess, dpair, &[], &comp);
         let mut nd = 0usize;
-        for (i, j, q1, q2, L) in dbl {
+        for (i, j, q1, q2, total_len) in dbl {
             let g1 = rart_core::render::diffraction::WedgeGeom {
                 n: ed[i].wedge_n, s: norm(sub(q1, src)), r: norm(sub(q2, q1)),
                 phi_s: 0.0, phi_r: 0.0, sin2_beta0: 1.0, reflection_sign: 1.0,
@@ -937,16 +937,16 @@ pub fn simulate_dir_diff_general(
                 if dbg_omni5 {
                     let (ps1, pr1) = edges::double_angles(mesh, &ed[i], src, q2);
                     let (ps2, pr2) = edges::double_angles(mesh, &ed[j], q1, rcv);
-                    eprintln!("[DD] L={L:.4} n1={:.2} n2={:.2} φs1={:.3} φr1={:.3} φs2={:.3} φr2={:.3} |D1|=({:+.3e},{:+.3e}) |D2|=({:+.3e},{:+.3e}) spread={:.3e}",
+                    eprintln!("[DD] L={total_len:.4} n1={:.2} n2={:.2} φs1={:.3} φr1={:.3} φs2={:.3} φr2={:.3} |D1|=({:+.3e},{:+.3e}) |D2|=({:+.3e},{:+.3e}) spread={:.3e}",
                               ed[i].wedge_n, ed[j].wedge_n, ps1, pr1, ps2, pr2, d1.0, d1.1, d2.0, d2.1, spread);
                 }
                 let re = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.cos() - d1.1.sin() * d2.1.sin()));
                 let im = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.sin() + d1.1.sin() * d2.1.cos()));
-                let _ = L;
+                let _ = total_len;
                 amp[b] = (re * re + im * im).sqrt() * g_emit[b];
                 ph[b] = im.atan2(re);
             }
-            arrivals.push(Arrival { d: L / 343.0, amp, ph, coherent: true });
+            arrivals.push(Arrival { d: total_len / 343.0, amp, ph, coherent: true });
             nd += 1;
         }
         n_diff += nd;
@@ -1109,7 +1109,6 @@ pub fn append_statistical_tail_t60(
             sum += v;
         }
         if sum <= 0.0 { continue }
-        let e0 = e_target / sum; // 每样本能量（不含渐入）
         // 40 ms 升余弦渐入
         let ramp_n = ((0.040 * fs) as usize).min(m);
         let mut ramp = vec![1.0f64; m];
@@ -1159,7 +1158,7 @@ fn mesh_volume(m: &MeshData) -> f64 {
 /// 3. **串联上限**：穿多个连通体时 TL 累乘；总 TL > 60 dB ⇒ 丢弃（能量已在数值噪声下）。
 #[allow(clippy::too_many_arguments)]
 pub fn simulate_transmission(
-    mesh: &MeshData, absorber: &Absorber, tl_per_mat: &std::collections::BTreeMap<String, Vec<f64>>,
+    mesh: &MeshData, _absorber: &Absorber, tl_per_mat: &std::collections::BTreeMap<String, Vec<f64>>,
     src: [f64; 3], rcv: [f64; 3], fs: f64, duration_s: f64,
     dir: &Directivity, aim: [f64; 3],
 ) -> (OmniIr, usize) {

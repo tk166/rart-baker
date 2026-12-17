@@ -9,7 +9,6 @@
 //! ⇒ 本模块只做"读进来的产物可信吗"这一件事，覆盖 `PLAN21 §3.4` 的第 1/3/4 条。
 
 use rart_core::bundle::{Bundle, FORMAT_VERSION};
-use rart_core::room::absorption::N_BANDS;
 
 use crate::error::{BakerError, Stage};
 
@@ -307,79 +306,362 @@ pub struct TiltRow {
     pub diff_db: f64,
 }
 
-/// 一键烘焙：几何 → ART → 模态 → 产物 → 门禁 → 报告。
+/// 一键烘焙（全类型化内存流水线，`PLAN23_1 Phase C`）：
+/// 几何载入 → 预检 → ART 积分 → MoD-ART 模态分解 + EDC → v1.1 产物打包 → 门禁 → 独立对拍。
 ///
-/// # 为什么内部还是调老 CLI 的三个子命令
-///
-/// `art` / `modart` / `bake` 各自 100~270 行、且已充分验证（含 GPU、采样器对比、
-/// 停止策略等分支）。把它们**整体**重写成库函数是一次高风险大改，收益只是"少一层 argv"。
-/// ⇒ 本轮先做**编排 + 门禁 + 独立对拍**（这是 M2 真正缺的东西），
-/// 把"拆成类型化步骤"留作后续（见 `doc/M2.md` 的待办）。
-///
-/// ⚠️ 阶段归属是**刻意**的：失败时能直接说出卡在第几步（老 CLI 的立身之本）。
+/// 零 `run_cli` 字符串拼接、零中间 `.mtx` 写盘再读回、零 ARPACK 重复求解。
+/// 若 `opts.work` 非空，会额外将 ART 中间量（`path_*.csv` / `ART_kernel_band_*.mtx`）
+/// 写出到工作目录供离线排查；若 `opts.work` 为空，则全程纯内存执行。
 pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     if !opts.mesh.exists() {
-        return Err(BakerError::new(Stage::Load, format!("找不到 {}", opts.mesh.display())));
+        return Err(BakerError::new(
+            Stage::Load,
+            format!("找不到 {}", opts.mesh.display()),
+        ));
     }
-    std::fs::create_dir_all(&opts.work)
-        .map_err(|e| BakerError::new(Stage::Prep, format!("建 {} 失败: {e}", opts.work.display())))?;
+    if !opts.materials_csv.exists() {
+        return Err(BakerError::new(
+            Stage::Materials,
+            format!("找不到 {}", opts.materials_csv.display()),
+        ));
+    }
 
-    // ── ② 预检（`[实测]` 教训：超出设计范围的输入必须**提前**警告，不能静默出数）
-    let mesh_prep = load_prep_mesh(&opts.mesh).map_err(|e| BakerError::new(Stage::Load, e))?;
-    let mats = load_materials_csv(&opts.materials_csv).map_err(|e| BakerError::new(Stage::Materials, e))?;
-    let pf = crate::preflight::check(&mesh_prep, &mats,
-        &crate::preflight::Opts { points: opts.points, rays: opts.rays, fs: opts.fs });
+    // ── ① / ③ 载入材质与几何（按 CSV 键序绑定 material_id，缺材质直接报错）
+    let mats = load_materials_csv(&opts.materials_csv)
+        .map_err(|e| BakerError::new(Stage::Materials, e))?;
+    let mesh = rart_core::Mesh::from_raves_obj(&opts.mesh, Some(&mats))
+        .map_err(|e| BakerError::new(Stage::Load, e))?;
+
+    // ── ② 输入预检（超出设计范围的输入提前拦截/警告）
+    let pf = crate::preflight::check(
+        &mesh,
+        &mats,
+        &crate::preflight::Opts {
+            points: opts.points,
+            rays: opts.rays,
+            fs: opts.fs,
+        },
+    );
     if !pf.can_proceed() {
         let e = pf.errors().next().unwrap();
-        return Err(BakerError::new(e_port(e.check), format!("预检不通过 `{}`：{}", e.check, e.detail)));
+        return Err(BakerError::new(
+            e_port(e.check),
+            format!("预检不通过 `{}`：{}", e.check, e.detail),
+        ));
+    }
+    let inward = mesh.check_normals_inward();
+    if !inward.is_inward() {
+        return Err(BakerError::new(
+            Stage::Prep,
+            format!(
+                "法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 会算错",
+                inward.inward, inward.outward
+            ),
+        ));
     }
 
-    // ④ ART 积分（最贵的一步：鞋盒 6 patch 约 2 s，真实房间分钟级）
-    run_cli(Stage::Integrate, &[
-        "art".into(), opts.mesh.display().to_string(),
-        "--materials".into(), opts.materials_csv.display().to_string(),
-        "-o".into(), opts.work.display().to_string(),
-        "--points".into(), opts.points.to_string(),
-        "--rays".into(), opts.rays.to_string(),
-        // `[S0-C]` 温湿度必须落进 ART —— 否则永远用默认 50 %RH/20 °C，
-        // 与 BRAS 给出的实测值不符（CR4 是 20.9 °C / 37.5 %RH）。
-        "--temperature".into(), format!("{}", opts.air.temperature_c),
-        "--humidity".into(), format!("{}", opts.air.relative_humidity_pct),
-        // 空气吸收口径：`center` = fc（BRAS/ISO），`lower` = fc/√2（raves）
-        "--air-at".into(), match opts.air.band_eval {
-            rart_core::phys::air::BandFreqEval::Center => "center".into(),
-            rart_core::phys::air::BandFreqEval::LowerBoundary => "lower".into(),
+    // ── ④ ART 形状因子与传递核积分（内存直传，显式 AirParams）
+    let style = rart_core::art::sampler::SamplerStyle::Raves;
+    let skip_mode = rart_core::art::full_integrate::SkipMode::PerPatch;
+    let art_opts = rart_core::art::kernel::ArtOpts::default();
+    let model = rart_core::art::full_integrate::integrate_full_air_opts(
+        style,
+        &mesh,
+        &mats,
+        opts.points,
+        opts.rays,
+        opts.air,
+        skip_mode,
+        &art_opts,
+    )
+    .map_err(|e| BakerError::new(Stage::Integrate, e))?;
+
+    if !opts.work.as_os_str().is_empty() {
+        write_art_work_dir(&opts.work, &model)
+            .map_err(|e| BakerError::new(Stage::Integrate, e))?;
+    }
+
+    // ── ⑤ MoD-ART 模态分解 + 逐带 EDC（单次建 SSM、单次 ARPACK、零重跑）
+    let short_mode = match opts.short_delay.as_str() {
+        "" | "error" => rart_core::modart::ssm::ShortDelay::Error,
+        "clamp" => rart_core::modart::ssm::ShortDelay::Clamp,
+        "drop" => rart_core::modart::ssm::ShortDelay::Drop,
+        other => {
+            return Err(BakerError::new(
+                Stage::Modal,
+                format!("未知 short_delay 策略 `{other}`（可选 error / clamp / drop）"),
+            ));
+        }
+    };
+    let (delays, _short_touched) =
+        rart_core::modart::ssm::integer_delays_with(&model.path_delays, opts.fs, short_mode)
+            .map_err(|e| BakerError::new(Stage::Modal, e))?;
+    let n_paths = model.num_paths;
+    let et_f32: Vec<f32> = model.path_etendues.iter().map(|&x| x as f32).collect();
+    let weights = &model.path_etendues;
+    let edc_rec = rart_core::modart::edc::Recursion {
+        fs: opts.fs,
+        steps: ((opts.fs * 4.0) as usize).max(4000),
+        floor: 1e-7,
+        floor_hold: 16,
+        min_record_ratio: 0.9,
+    };
+
+    let mut all_modes = Vec::new();
+    let mut band_summary = Vec::new();
+    for (bi, bk) in model.band_kernels.iter().enumerate() {
+        let band = bi + 1;
+        let ss = rart_core::modart::ssm::build_ssm(&bk.kernel, &delays)
+            .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band} 建 SSM 失败: {e}")))?;
+
+        let mut arp = rart_core::modart::arpack::ArpackSolver::default();
+        arp.sample_rate = opts.fs;
+        arp.num_thresh = Some(opts.nev);
+        arp.t60_thresh = Some(0.5);
+        let set = rart_core::modart::PoleSolver::solve(&arp, &ss.ssm, opts.nev, 1.0)
+            .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band} ARPACK 失败: {e}")))?;
+
+        let ropts = rart_core::modart::residue::ResidueOpts {
+            kernel: &bk.kernel,
+            etendues: &et_f32,
+            num_paths: n_paths,
+        };
+        let res = rart_core::modart::residue::extract(&set, &ropts, ss.size)
+            .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band} 残差失败: {e}")))?;
+        let bands = vec![band as u32; set.right.len()];
+        let poles = rart_core::modart::residue::to_poles(&set, &res, &bands, opts.fs)
+            .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band} 极点转换失败: {e}")))?;
+
+        let dec = rart_core::modart::edc::energy_decay2(&ss, weights, edc_rec);
+        let r = rart_core::modart::edc::fit_edc_checked(
+            &dec.energy,
+            edc_rec.fs,
+            edc_rec.min_record_ratio,
+        );
+        let fc = mats
+            .band_centers_hz
+            .get(bi)
+            .copied()
+            .unwrap_or(f64::NAN);
+        band_summary.push(rart_core::bundle::BandSummary {
+            band_hz: fc,
+            method: "edc".into(),
+            count: set.right.len(),
+            t30_s: r.t30,
+            t20_s: r.t20,
+            edt_s: None,
+            fit_rms_db: if r.t30_rms_db.is_finite() {
+                Some(r.t30_rms_db)
+            } else {
+                None
+            },
+            record_short: r.record_short,
+            tail_db: Some(r.tail_db),
+        });
+        all_modes.extend(poles.modes);
+    }
+    if all_modes.is_empty() {
+        return Err(BakerError::new(Stage::Modal, "未求得任何有效模态"));
+    }
+
+    // ── ⑧ 组装 v1.1 .sabundle（共用单零槽位处理无效对，杜绝 O(N²) OOM）
+    let np = model.num_patches;
+    let mut pairs: Vec<Option<u32>> = vec![None; np * np];
+    for i in 0..np {
+        for j in 0..np {
+            let v = model.path_indexing[i + j * np];
+            if v > 0 && (v as usize) <= n_paths {
+                pairs[i * np + j] = Some((v - 1) as u32);
+            }
+        }
+    }
+    let mut next_slot = all_modes.first().map_or(0, |m| m.left.len());
+    let n_invalid = pairs.iter().filter(|p| p.is_none()).count();
+    let extra = usize::from(n_invalid > 0);
+    if extra > 0 {
+        let shared = next_slot as u32;
+        for p in pairs.iter_mut() {
+            if p.is_none() {
+                *p = Some(shared);
+            }
+        }
+        next_slot += 1;
+        for m in all_modes.iter_mut() {
+            m.left.push(0.0);
+            m.right.push(0.0);
+        }
+    }
+    let table = rart_core::bundle::PathTable {
+        pairs,
+        num_slots: next_slot,
+        num_valid_pairs: np * np,
+        planar_slots: extra,
+    };
+
+    let mut per_band: std::collections::BTreeMap<u32, usize> = Default::default();
+    for m in &all_modes {
+        *per_band.entry(m.band).or_insert(0) += 1;
+    }
+
+    let geometry = mesh.to_bundle_geometry();
+    let geom_hash = format!("{:016x}", geometry_fingerprint(&geometry));
+    let volume_m3 = mesh.volume().abs();
+    let surface_m2 = mesh.surface_area();
+    let mut recipe = rart_core::bundle::Recipe::default();
+    recipe.volume_m3 = Some(volume_m3);
+    recipe.surface_m2 = Some(surface_m2);
+    recipe.num_patches = Some(mesh.num_patches());
+    recipe.num_triangles = Some(mesh.num_triangles());
+    recipe.num_paths = Some(n_paths);
+    recipe.points_per_square_meter = Some(opts.points);
+    recipe.rays_per_hemisphere = Some(opts.rays as u32);
+    recipe.band_centers_hz = mats.band_centers_hz.clone();
+    recipe.convention = Some(rart_core::Convention::default().name().to_string());
+    recipe.air_temperature_c = Some(opts.air.temperature_c);
+    recipe.air_humidity_pct = Some(opts.air.relative_humidity_pct);
+    recipe.air_band_eval = Some(match opts.air.band_eval {
+        rart_core::phys::air::BandFreqEval::Center => "center".into(),
+        rart_core::phys::air::BandFreqEval::LowerBoundary => "lower".into(),
+    });
+    recipe.sampler = Some(style.name().to_string());
+    recipe.skip_mode = Some("per-patch".into());
+    recipe.geom_hash = Some(geom_hash);
+
+    let mut bundle = Bundle {
+        manifest: rart_core::bundle::Manifest {
+            version: FORMAT_VERSION,
+            created_at: now_unix_s(),
+            generator: format!("rart-baker {}", env!("CARGO_PKG_VERSION")),
+            files: Default::default(),
+            recipe,
         },
-    ])?;
+        geometry,
+        materials: mats,
+        poles: rart_core::bundle::Poles {
+            modes: all_modes,
+            modes_per_band: per_band,
+            band_summary,
+            paths: Some(table),
+        },
+        kernels: None,
+        topology: rart_core::bundle::Topology {
+            open_edges: rart_core::prep::repair::count_open_edges(&mesh),
+            nonmanifold_edges: rart_core::prep::repair::count_nonmanifold_edges(&mesh),
+            degenerate_triangles: 0,
+            surface_m2,
+            volume_m3,
+            normals_inward: inward.is_inward(),
+            mean_absorption: Vec::new(),
+        },
+    };
+    bundle.topology.mean_absorption = mean_alpha(&bundle).to_vec();
 
-    // ⑤ MoD-ART 模态分解
-    run_cli(Stage::Modal, &[
-        "modart".into(), opts.work.display().to_string(),
-        "--nev".into(), opts.nev.to_string(),
-        "--fs".into(), opts.fs.to_string(),
-        "--short-delay".into(), opts.short_delay.clone(),
-    ])?;
-
-    // ⑧ 打包产物
-    run_cli(Stage::Package, &[
-        "bake".into(), opts.work.display().to_string(),
-        "-o".into(), opts.out.display().to_string(),
-        "--nev".into(), opts.nev.to_string(),
-        "--fs".into(), opts.fs.to_string(),
-        "--short-delay".into(), opts.short_delay.clone(),
-    ])?;
-
+    bundle
+        .write(&opts.out)
+        .map_err(|e| BakerError::new(Stage::Package, format!("写出产物失败: {e}")))?;
     let bundle = Bundle::read(&opts.out)
         .map_err(|e| BakerError::new(Stage::Package, format!("读回产物失败: {e}")))?;
 
-    // 门禁 + 两条独立对拍
+    // ── ⑦ 门禁 + 两条独立对拍
     let verdict = check_bundle(&bundle);
     if let Some(g) = verdict.errors().next() {
-        return Err(BakerError::new(g.step, format!("门禁 `{}` 不通过：{}", g.check, g.detail)));
+        return Err(BakerError::new(
+            g.step,
+            format!("门禁 `{}` 不通过：{}", g.check, g.detail),
+        ));
     }
     let t60 = t60_vs_analytic_with(&bundle, opts.air);
     let tilt = level_tilt(&bundle, opts.fs);
-    Ok(BuildOutcome { bundle, verdict, t60, tilt, preflight: pf })
+    Ok(BuildOutcome {
+        bundle,
+        verdict,
+        t60,
+        tilt,
+        preflight: pf,
+    })
+}
+
+fn now_unix_s() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+fn geometry_fingerprint(g: &rart_core::bundle::Geometry) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    for &v in &g.vertices {
+        mix(&v.to_le_bytes());
+    }
+    for &t in &g.triangles {
+        mix(&t.to_le_bytes());
+    }
+    for &p in &g.patch_ids {
+        mix(&p.to_le_bytes());
+    }
+    for &m in &g.material_ids {
+        mix(&m.to_le_bytes());
+    }
+    h
+}
+
+fn write_art_work_dir(
+    dir: &Path,
+    model: &rart_core::art::kernel::ArtModel,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("建工作目录 {} 失败: {e}", dir.display()))?;
+    let csv = |v: &[f64]| {
+        v.iter()
+            .map(|x| format!("{x:.18}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    std::fs::write(dir.join("path_lengths.csv"), csv(&model.path_lengths) + "\n")
+        .map_err(|e| format!("写 path_lengths.csv: {e}"))?;
+    std::fs::write(dir.join("path_delays.csv"), csv(&model.path_delays) + "\n")
+        .map_err(|e| format!("写 path_delays.csv: {e}"))?;
+    std::fs::write(dir.join("path_etendues.csv"), csv(&model.path_etendues) + "\n")
+        .map_err(|e| format!("写 path_etendues.csv: {e}"))?;
+
+    let np = model.num_patches;
+    let mut mm = String::from("%%MatrixMarket matrix coordinate integer general\n");
+    let nz: Vec<(usize, usize, i32)> = (0..np * np)
+        .filter(|&k| model.path_indexing[k] > 0)
+        .map(|k| (k % np, k / np, model.path_indexing[k]))
+        .collect();
+    mm.push_str(&format!("{np} {np} {}\n", nz.len()));
+    for (i, j, v) in &nz {
+        mm.push_str(&format!("{} {} {v}\n", i + 1, j + 1));
+    }
+    std::fs::write(dir.join("path_indexing.mtx"), mm)
+        .map_err(|e| format!("写 path_indexing.mtx: {e}"))?;
+
+    for (bi, bk) in model.band_kernels.iter().enumerate() {
+        let n = bk.kernel.rows;
+        let mut s = String::from("%%MatrixMarket matrix coordinate real general\n");
+        s.push_str(&format!("{n} {n} {}\n", bk.kernel.nnz()));
+        for r in 0..n {
+            for p in bk.kernel.indptr[r] as usize..bk.kernel.indptr[r + 1] as usize {
+                s.push_str(&format!(
+                    "{} {} {:.18e}\n",
+                    r + 1,
+                    bk.kernel.indices[p] + 1,
+                    bk.kernel.data[p]
+                ));
+            }
+        }
+        std::fs::write(dir.join(format!("ART_kernel_band_{}.mtx", bi + 1)), s)
+            .map_err(|e| format!("写 ART_kernel_band_{}.mtx: {e}", bi + 1))?;
+    }
+    Ok(())
 }
 
 /// 预检项 → 阶段归属（让报错能说"卡在第几步"）。
@@ -393,25 +675,12 @@ fn e_port(check: &str) -> Stage {
     }
 }
 
-/// 委托给 `rart-core` 唯一 raves-OBJ 解析器（`PLAN22_6 Phase 3 / S1-C`）。
-fn load_prep_mesh(path: &Path) -> Result<rart_core::room::prep::Mesh, String> {
-    rart_core::Mesh::from_raves_obj(path, None)
-}
-
 pub fn load_materials_csv_public(path: &Path) -> Result<rart_core::bundle::Materials, String> {
     rart_core::bundle::Materials::from_raves_csv(path)
 }
 
 fn load_materials_csv(path: &Path) -> Result<rart_core::bundle::Materials, String> {
     rart_core::bundle::Materials::from_raves_csv(path)
-}
-
-fn run_cli(stage: Stage, args: &[String]) -> Result<(), BakerError> {
-    let code = crate::legacy::run_baker(args.to_vec());
-    if code != 0 {
-        return Err(BakerError::new(stage, format!("老 CLI `{}` 退出码 {code}", args[0])));
-    }
-    Ok(())
 }
 
 /// 逐带平均吸声系数（面积加权）。
@@ -520,7 +789,7 @@ pub fn t60_vs_analytic_full(
         } else {
             None
         };
-    let summary = rart_core::late::band_t60_summary(
+    let summary = rart_core::room::late_summary::band_t60_summary(
         &pairs, convention.t60_summary(), auto_edc);
     let t_modal: [f64; N_BANDS] = std::array::from_fn(|i| summary[i].t60);
 
@@ -574,7 +843,7 @@ pub fn t60_vs_analytic_full(
 /// ⇒ 倾斜对上才说明量级可信。这是 M2 里唯一能拿产物直接验的能量判据。
 pub fn level_tilt(b: &Bundle, fs: f64) -> Vec<TiltRow> {
     use rart_core::room::absorption::N_BANDS;
-    let (modal, _) = rart_core::late::pole_bands_from_bundle(&b.poles, N_BANDS, fs);
+    let (modal, _) = rart_core::room::late_summary::pole_bands_from_bundle(&b.poles, N_BANDS, fs);
     let alpha = mean_alpha(b);
     let s = b.topology.surface_m2;
     let centers: Vec<f64> = if b.materials.band_centers_hz.is_empty() {
@@ -584,7 +853,7 @@ pub fn level_tilt(b: &Bundle, fs: f64) -> Vec<TiltRow> {
     let diffuse: Vec<f64> = (0..N_BANDS).map(|band| {
         let fc = centers.get(band).copied().unwrap_or(1000.0);
         let a = (alpha[band] * s).max(1e-12);
-        rart_core::late::diffuse_pressure_sq(2.0 * std::f64::consts::PI * fc, a)
+        rart_core::room::late_summary::diffuse_pressure_sq(2.0 * std::f64::consts::PI * fc, a)
     }).collect();
     let db = |x: f64| 10.0 * x.max(1e-30).log10();
     let m0 = db(modal[0]);

@@ -97,7 +97,7 @@ fn empty_bundle() -> rart_core::bundle::Bundle {
 /// （`PLAN22 §14.2`）。判据必须钉住"消费者用的是产物里那个数"。
 #[test]
 fn bundle_summary_takes_precedence_over_poles() {
-    use rart_core::bundle::{BandSummary, Bundle, Mode, Poles};
+    use rart_core::bundle::{BandSummary, Mode, Poles};
     let mut b = empty_bundle();
     b.materials.band_centers_hz = vec![125.0, 250.0];
     // 极点侧故意给一个**明显不同**的值（调和平均会得到 0.25 s）
@@ -129,7 +129,7 @@ fn bundle_summary_takes_precedence_over_poles() {
 /// `[为什么]` 静默降级正是"三个数"的成因。缺数据必须看得见。
 #[test]
 fn legacy_bundle_without_summary_must_say_downgraded() {
-    use rart_core::bundle::{Bundle, Mode, Poles};
+    use rart_core::bundle::{Mode, Poles};
     let mut b = empty_bundle();
     b.materials.band_centers_hz = vec![500.0];
     b.poles = Poles {
@@ -146,7 +146,7 @@ fn legacy_bundle_without_summary_must_say_downgraded() {
 /// **判据 3**：`record_short == true` 的带 ⇒ 不可验收（`H6` 闸 ①）。
 #[test]
 fn record_short_band_blocks_acceptance() {
-    use rart_core::bundle::{BandSummary, Bundle, Poles};
+    use rart_core::bundle::{BandSummary, Poles};
     let mut b = empty_bundle();
     b.materials.band_centers_hz = vec![125.0];
     b.poles = Poles {
@@ -173,7 +173,7 @@ fn record_short_band_blocks_acceptance() {
 /// **判据 1**：极点路径的报告（大量字段缺失）必须能 round-trip。
 #[test]
 fn poles_report_round_trips() {
-    use rart_core::bundle::{Bundle, Mode, Poles};
+    use rart_core::bundle::{Mode, Poles};
     let mut b = empty_bundle();
     b.materials.band_centers_hz = vec![125.0, 250.0];
     b.poles = Poles {

@@ -21,12 +21,18 @@
 //! 新骨架（`pipeline` / `report` / `error`）是**增量**：它把"判据"从 CLI 里抽出来，
 //! 变成可以被 GUI、CI、其他程序调用的库函数。
 
+#[cfg(feature = "eval")]
 pub mod echo;
 pub mod error;
+#[cfg(feature = "eval")]
 pub mod iso3382;
+#[cfg(feature = "eval")]
 pub mod rt;
+#[cfg(feature = "eval")]
 pub mod omni;
+#[cfg(feature = "eval")]
 pub mod plate_ka;
+#[cfg(feature = "eval")]
 pub mod wavread;
 pub mod legacy;
 pub mod pipeline;
@@ -35,6 +41,7 @@ pub mod preflight;
 pub mod report;
 
 pub use error::{BakerError, Stage};
+#[cfg(feature = "eval")]
 pub use iso3382::{aggregate, point_from_band_irs, point_from_band_irs_with, point_from_ir,
                   point_from_ir_bands, BandParams, BandStat, PointParams,
                   BANDS as ISO_BANDS, BANDS_THIRD};
@@ -87,5 +94,5 @@ pub fn load_angle_csv_public(path: &std::path::Path) -> Result<Vec<(String, f64,
     Ok(out)
 }
 
-/// 默认的 6 个倍频程中心（与 `rart-core` 的分带一致）。
-pub const DEFAULT_BANDS_HZ: [f64; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+/// 默认的 6 个倍频程中心（单一真源来自 `rart-core`）。
+pub const DEFAULT_BANDS_HZ: [f64; 6] = rart_core::room::absorption::OCTAVE_CENTERS_HZ;

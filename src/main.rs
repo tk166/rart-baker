@@ -95,34 +95,122 @@ fn cmd_stages() -> i32 {
     0
 }
 
+/// 严格校验 CLI 参数：拒绝未知 `--flag` / `-x`、缺值选项与非法数值（退出码 2）。
+fn validate_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<(), String> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            if i + 1 >= args.len() {
+                return Err(format!("参数 `{a}` 缺少取值"));
+            }
+            i += 2;
+        } else if bool_flags.contains(&a) {
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(format!("未知参数 `{a}`"));
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+fn parse_opt<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    match args.iter().position(|a| a == flag) {
+        None => Ok(default),
+        Some(i) => {
+            let v = args.get(i + 1).ok_or_else(|| format!("参数 `{flag}` 缺少取值"))?;
+            v.parse::<T>().map_err(|e| format!("参数 `{flag}` 取值 `{v}` 非法: {e}"))
+        }
+    }
+}
+
 /// `rart-baker build <mesh.obj> --materials <csv> -o <bundle_dir>`：**一键烘焙**。
 fn cmd_build(args: &[String]) -> i32 {
+    if let Err(e) = validate_flags(
+        args,
+        &[
+            "--materials", "-o", "--work", "--points", "--rays", "--nev", "--fs",
+            "--short-delay", "--temperature", "--humidity", "--air-at",
+        ],
+        &[],
+    ) {
+        eprintln!("❌ {e}");
+        return 2;
+    }
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).map(String::as_str));
     let (Some(mesh), Some(mats), Some(out)) = (args.get(1), get("--materials"), get("-o")) else {
         eprintln!("用法: rart-baker build <mesh.obj> --materials <materials.csv> -o <bundle_dir>");
         eprintln!("      [--work <dir>] [--points 20] [--rays 500] [--nev 6] [--fs 2000]");
+        eprintln!("      [--short-delay error|clamp|drop] [--temperature 20] [--humidity 50] [--air-at center|lower]");
         return 2;
     };
+    let points = match parse_opt::<f64>(args, "--points", 20.0) {
+        Ok(v) if v.is_finite() && v > 0.0 => v,
+        Ok(v) => { eprintln!("❌ --points 必须为正有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let rays = match parse_opt::<usize>(args, "--rays", 500) {
+        Ok(v) if v > 0 => v,
+        Ok(v) => { eprintln!("❌ --rays 必须 > 0（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let nev = match parse_opt::<usize>(args, "--nev", 6) {
+        Ok(v) if v > 0 => v,
+        Ok(v) => { eprintln!("❌ --nev 必须 > 0（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let fs = match parse_opt::<f64>(args, "--fs", 2000.0) {
+        Ok(v) if v.is_finite() && v > 0.0 => v,
+        Ok(v) => { eprintln!("❌ --fs 必须为正有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let temperature_c = match parse_opt::<f64>(args, "--temperature", 20.0) {
+        Ok(v) if v.is_finite() => v,
+        Ok(v) => { eprintln!("❌ --temperature 必须为有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let relative_humidity_pct = match parse_opt::<f64>(args, "--humidity", 50.0) {
+        Ok(v) if v.is_finite() && (0.0..=100.0).contains(&v) => v,
+        Ok(v) => { eprintln!("❌ --humidity 必须在 0..=100（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
+    let band_eval = match get("--air-at") {
+        None | Some("center") => rart_core::phys::air::BandFreqEval::Center,
+        Some("lower") => rart_core::phys::air::BandFreqEval::LowerBoundary,
+        Some(other) => {
+            eprintln!("❌ 未知 --air-at `{other}`（可选 center / lower）");
+            return 2;
+        }
+    };
+    let short_delay = match get("--short-delay") {
+        None => String::new(),
+        Some(s @ ("error" | "clamp" | "drop")) => s.to_string(),
+        Some(other) => {
+            eprintln!("❌ 未知 --short-delay `{other}`（可选 error / clamp / drop）");
+            return 2;
+        }
+    };
     let out_path = std::path::PathBuf::from(out);
-    let work = get("--work").map(std::path::PathBuf::from)
-        .unwrap_or_else(|| out_path.with_extension("work"));
+    let work = get("--work").map(std::path::PathBuf::from).unwrap_or_default();
     let opts = rart_baker::BuildOpts {
         mesh: mesh.into(), materials_csv: mats.into(),
         out: out_path.clone(), work,
-        points: get("--points").and_then(|v| v.parse().ok()).unwrap_or(20.0),
-        rays: get("--rays").and_then(|v| v.parse().ok()).unwrap_or(500),
-        nev: get("--nev").and_then(|v| v.parse().ok()).unwrap_or(6),
-        fs: get("--fs").and_then(|v| v.parse().ok()).unwrap_or(2000.0),
-        short_delay: get("--short-delay").unwrap_or("").to_string(),
+        points,
+        rays,
+        nev,
+        fs,
+        short_delay,
         // `[S0-C]` 温湿度必须能传：BRAS 每个场景都有自己的实测值
         air: rart_core::phys::air::AirParams {
-            temperature_c: get("--temperature").and_then(|v| v.parse().ok()).unwrap_or(20.0),
-            relative_humidity_pct: get("--humidity").and_then(|v| v.parse().ok()).unwrap_or(50.0),
+            temperature_c,
+            relative_humidity_pct,
             pressure_kpa: 101.325,
-            band_eval: match get("--air-at") {
-                Some("lower") => rart_core::phys::air::BandFreqEval::LowerBoundary,
-                _ => rart_core::phys::air::BandFreqEval::Center,
-            },
+            band_eval,
         },
     };
     println!("=== 一键烘焙 ===");
@@ -208,6 +296,10 @@ fn cmd_build(args: &[String]) -> i32 {
 
 /// `rart-baker gate <bundle_dir>`：产物出库前的门禁。
 fn cmd_gate(args: &[String]) -> i32 {
+    if let Err(e) = validate_flags(args, &[], &[]) {
+        eprintln!("❌ {e}");
+        return 2;
+    }
     let Some(dir) = args.get(1) else {
         eprintln!("用法: rart-baker gate <bundle_dir>");
         return 2;
@@ -228,6 +320,10 @@ fn cmd_gate(args: &[String]) -> i32 {
 
 /// `rart-baker report <bundle_dir> [--ir <ir.json>]`：指标报告。
 fn cmd_report(args: &[String]) -> i32 {
+    if let Err(e) = validate_flags(args, &["--ir", "--fs"], &[]) {
+        eprintln!("❌ {e}");
+        return 2;
+    }
     let Some(dir) = args.get(1) else {
         eprintln!("用法: rart-baker report <bundle_dir> [--ir <samples.json>] [--fs Hz]");
         return 2;
@@ -241,8 +337,11 @@ fn cmd_report(args: &[String]) -> i32 {
     } else { b.materials.band_centers_hz.clone() };
 
     let ir_path = args.iter().position(|a| a == "--ir").and_then(|i| args.get(i + 1));
-    let fs = args.iter().position(|a| a == "--fs").and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<f64>().ok()).unwrap_or(48000.0);
+    let fs = match parse_opt::<f64>(args, "--fs", 48000.0) {
+        Ok(v) if v.is_finite() && v > 0.0 => v,
+        Ok(v) => { eprintln!("❌ --fs 必须为正有限数（实际 {v}）"); return 2 }
+        Err(e) => { eprintln!("❌ {e}"); return 2 }
+    };
 
     let rep = match ir_path {
         Some(p) => {

@@ -27,7 +27,7 @@
 //! 把流水线切成 4 个**各自有独立判据**的关卡，错在哪一步立刻可见。
 
 use rart_core::bundle::{Bundle, Mode, Poles, Recipe, Topology};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// 生产烘焙类旧子命令入口（8 个子命令）。返回退出码，不自己 `exit`。
 pub fn run_baker(args: Vec<String>) -> i32 {
@@ -54,6 +54,7 @@ pub fn run_baker(args: Vec<String>) -> i32 {
     }
 }
 
+#[cfg(feature = "eval")]
 /// 评测/仿真/科研类旧子命令入口（8 个子命令）。返回退出码，不自己 `exit`。
 pub fn run_eval(args: Vec<String>) -> i32 {
     if args.is_empty() {
@@ -208,7 +209,7 @@ fn cmd_from_raves(args: &[String]) -> rart_core::Result<()> {
         manifest: rart_core::bundle::Manifest {
             version: rart_core::bundle::FORMAT_VERSION,
             created_at: now_iso8601(),
-            generator: format!("sabake {}", env!("CARGO_PKG_VERSION")),
+            generator: format!("rart-baker {}", env!("CARGO_PKG_VERSION")),
             files: Default::default(),
             recipe,
         },
@@ -223,6 +224,7 @@ fn cmd_from_raves(args: &[String]) -> rart_core::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "eval")]
 fn cmd_verify(path: Option<&str>) -> rart_core::Result<()> {
     let path = path.ok_or("verify 需要 <bundle_dir>")?;
     let b = Bundle::read(path)?;
@@ -462,6 +464,7 @@ fn extend_modes(modes: &mut [Mode], extra: usize) {
 /// ```
 ///
 /// 用 `echogram_sample_rate`（raves 的 5000 Hz）去算 `A` 的极点会差几十倍。
+#[cfg(feature = "eval")]
 fn cmd_solve(args: &[String]) -> rart_core::Result<()> {
     let path = args.get(1).ok_or("solve 需要 <art_kernel.mtx>")?;
     let nev: usize = arg_value(args, "--nev")
@@ -919,29 +922,16 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
             (m, bs)
         }
     };
-    let per_band: usize = all_modes.iter().map(|m| m.band as usize).max().unwrap_or(0);
-
-    let mut first = true;
-    let mut path_indexing: Option<Vec<i32>> = None;
-    for band in 1..=per_band {
-        if first {
-            // 路径索引只需一次（几何量）
-            let (idx, n_bad) = load_raves_path_indexing_lenient(
-                &dir.join("path_indexing.mtx"), n_paths)?;
-            println!("  路径索引：{n_bad} 个无效项（raves 用 0 表示）");
-            path_indexing = Some(idx);
-            first = false;
-        }
-        let _ = band;
-        break;
-    }
+    // 路径索引只需一次（几何量）
+    let (idx, n_bad) = load_raves_path_indexing_lenient(
+        &dir.join("path_indexing.mtx"), n_paths)?;
+    println!("  路径索引：{n_bad} 个无效项（raves 用 0 表示）");
     if all_modes.is_empty() {
         return Err("找不到任何 ART_kernel_band_*.mtx".into());
     }
 
     // 用 PathTable 表达索引（`-1` 会让 RAC 输出恒为零，见 NOTE_neg1_blackout.md）
     let n_tri = mesh.num_triangles();
-    let idx = path_indexing.unwrap();
     let mut pairs: Vec<Option<u32>> = idx.iter()
         .map(|&v| if v < 0 { None } else { Some(v as u32) }).collect();
     // ── 无效对（同平面相邻 / 被遮挡）的槽位分配
@@ -1027,7 +1017,7 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
         manifest: rart_core::bundle::Manifest {
             version: rart_core::bundle::FORMAT_VERSION,
             created_at: now_iso8601(),
-            generator: format!("sabake {} (自研管线)", env!("CARGO_PKG_VERSION")),
+            generator: format!("rart-baker {} (自研管线)", env!("CARGO_PKG_VERSION")),
             files: Default::default(),
             recipe,
         },
@@ -1135,12 +1125,14 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
         return Err(format!("法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 会算错",
                            inward.inward, inward.outward));
     }
-    // 采样器：`--sampler raves|golden`，也可用环境变量 SACORE_SAMPLER
-    let style = match arg_value(args, "--sampler") {
-        Some("golden") => rart_core::art::sampler::SamplerStyle::GoldenSpiral,
-        Some("raves") => rart_core::art::sampler::SamplerStyle::Raves,
-        Some(o) => return Err(format!("未知采样器 {o}（可选 raves / golden）")),
-        None => rart_core::art::sampler::SamplerStyle::from_env(),
+    // 采样器：`--sampler raves|golden`（默认 raves；兼容 CLI 层 SACORE_SAMPLER 环境变量）
+    let style = match arg_value(args, "--sampler")
+        .map(str::to_string)
+        .or_else(|| std::env::var("SACORE_SAMPLER").ok())
+    {
+        Some(o) => rart_core::art::sampler::SamplerStyle::parse(&o)
+            .ok_or_else(|| format!("未知采样器 {o}（可选 raves / golden）"))?,
+        None => rart_core::art::sampler::SamplerStyle::Raves,
     };
     if let Some(sv) = sweep_s {
         return cmd_art_sweep(
@@ -1306,7 +1298,7 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
 /// 只是把能量在"扩散"与"镜面"之间重新分配。
 fn cmd_art_sweep(
     mesh: &rart_core::Mesh, materials: &rart_core::bundle::Materials, out: &Path,
-    mesh_path: &str, mat_path: &str, points: f64, rays: usize, svals: &[f64],
+    mesh_path: &str, _mat_path: &str, points: f64, rays: usize, svals: &[f64],
     style: rart_core::art::sampler::SamplerStyle,
     humidity: f64, temperature: f64, air_at: f64,
 ) -> rart_core::Result<()> {
@@ -1381,6 +1373,7 @@ fn cmd_art_sweep(
 /// `[实测]` 小场景 GPU 只快 4.7×（固定开销主导：编译 shader + 建 BLAS/TLAS），
 /// 到 768 三角形才拉开到 139×。
 /// ⇒ 规模小的时候用 GPU 反而增加复杂度，所以 `--gpu` 是**显式选择**。
+#[cfg(feature = "eval")]
 fn cmd_integrate(args: &[String]) -> rart_core::Result<()> {
     let dir = args.get(1).ok_or("integrate 需要 <raves_dir>")?;
     let dir = Path::new(dir);
@@ -1417,40 +1410,7 @@ fn cmd_integrate(args: &[String]) -> rart_core::Result<()> {
     println!("  CPU：{} 条可见路径，{cpu_ms:.0} ms", cpu.num_paths);
 
     if use_gpu {
-        #[cfg(feature = "gpu")]
-        {
-            match sagpu::metal::probe() {
-                Ok(st) if st.supports_raytracing => {
-                    println!("  GPU：{}（硬件光追）", st.device_name);
-                }
-                Ok(st) => return Err(format!("{} 不支持硬件光追", st.device_name)),
-                Err(e) => return Err(format!("GPU 不可用：{e}")),
-            }
-            let t1 = std::time::Instant::now();
-            let gpu = rart_core::art::Integrator::integrate(
-                &sagpu::GpuIntegrator::default(), &scene, &opts)?;
-            let gpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
-            println!("  GPU：{} 条可见路径，{gpu_ms:.0} ms  ⇒ 加速 {:.1}×",
-                     gpu.num_paths, cpu_ms / gpu_ms);
-
-            // 交叉验证
-            let same = cpu.path_indexing == gpu.path_indexing;
-            let cl: Vec<f32> = cpu.path_lengths.iter().cloned().filter(|&x| x > 0.0).collect();
-            let gl: Vec<f32> = gpu.path_lengths.iter().cloned().filter(|&x| x > 0.0).collect();
-            let med = |v: &[f32]| { let mut x = v.to_vec();
-                x.sort_by(|a,b| a.total_cmp(&b)); x[x.len()/2] };
-            let rel = if cl.is_empty() || gl.is_empty() { f32::NAN }
-                      else { let (mc, mg) = (med(&cl), med(&gl));
-                             (mg - mc).abs() / mc };
-            println!("  交叉验证：可见性 {}   路径长度中位数相对误差 {:.2}%",
-                     if same { "✅ 一致" } else { "❌ 不一致" }, rel * 100.0);
-            if !same { return Err("GPU 与 CPU 的可见性不一致".into()) }
-            if !(rel < 0.05) { return Err(format!("路径长度中位数差 {:.1}% ≥ 5%", rel * 100.0)) }
-        }
-        #[cfg(not(feature = "gpu"))]
-        {
-            return Err("本二进制未启用 GPU 后端（用 `cargo build --features gpu`）".into());
-        }
+        return Err("GPU 后端尚未合入当前仓库，请移除 --gpu 参数使用 CPU 积分器".into());
     }
     Ok(())
 }
@@ -1503,9 +1463,6 @@ fn write_obj(path: &Path, mesh: &rart_core::Mesh) -> rart_core::Result<()> {
     std::fs::write(path, s).map_err(|e| format!("写 {} 失败: {e}", path.display()))
 }
 
-#[allow(dead_code)]
-fn _unused(p: PathBuf) -> PathBuf { p }
-
 /// `--lu apple|superlu`：稀疏 LU 后端。
 ///
 /// 默认 **superlu**（`[实测]` 同一份 SSM：分解 2.78 s vs 27.7 s、回代 11.1 ms vs 37.9 ms；
@@ -1532,6 +1489,7 @@ fn parse_lu(args: &[String]) -> rart_core::Result<rart_core::modart::sparselu::L
 /// 而 `build_ssm`（Σm 阶稀疏矩阵）是其中唯一的大头。所以这里**先建一次 SSM**，
 /// 再让每个被选中的方法各自跑，最后并排打印——烘焙界面可以照着这个接口做多选，
 /// 挑一个口径收工。判据见 `EVAL03_SIMULATION01` §20。
+#[cfg(feature = "eval")]
 fn cmd_t60(args: &[String]) -> rart_core::Result<()> {
     use rart_core::modart::edc::Recursion;
     use rart_core::modart::estimator::{self, Method, Prepared};
@@ -1637,6 +1595,7 @@ fn cmd_t60(args: &[String]) -> rart_core::Result<()> {
 /// 只做一件事：把 SSM 组装出来、用我们的 `SparseLu` 分解一次、然后反复回代计时。
 /// 目的是把「LU 回代本身的成本」从 ARPACK 的缓存污染里隔离出来，
 /// 与 SuperLU（scipy `splu`）在同一矩阵上的耗时对比。
+#[cfg(feature = "eval")]
 fn cmd_bench_lu(args: &[String]) -> rart_core::Result<()> {
     let dir = std::path::Path::new(args.get(1).ok_or("bench-lu 需要 <raves_dir>")?);
     let fs: f64 = arg_value(args, "--fs").and_then(|v| v.parse().ok()).unwrap_or(2000.0);
@@ -1676,6 +1635,7 @@ fn cmd_bench_lu(args: &[String]) -> rart_core::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "eval")]
 fn bytemuck_f64(v: &[f64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 8);
     for x in v { out.extend_from_slice(&x.to_le_bytes()) }
@@ -1784,6 +1744,7 @@ fn cmd_dedupe(args: &[String]) -> rart_core::Result<()> {
 ///
 /// 低频模态 FEM（`PLAN17` N1）：腔体体素掩码 → hex8 + 集中质量 → 对称 ARPACK
 /// shift-invert（SuperLU，f64）→ 色散反演 → `f_n`（+ 振型与质量，供 N2/N5 用）。
+#[cfg(feature = "eval")]
 fn cmd_fem(args: &[String]) -> rart_core::Result<()> {
     let src = args.get(1).ok_or("fem 需要 <mesh_dir> 或 --box Lx,Ly,Lz")?;
     let outdir = std::path::Path::new(args.get(2).ok_or("fem 需要 <out_dir>")?);
@@ -1880,7 +1841,7 @@ fn cmd_fem(args: &[String]) -> rart_core::Result<()> {
     }
     // N2：ζ_n / T60_n（需要材质表；没有就跳过）
     let mut damps = Vec::new();
-    if let Some((names, rows)) = &mat_table {
+    if let Some((_names, rows)) = &mat_table {
         let alpha = |mat: u16, band: usize| -> f64 {
             if mat == 0 { return 0.0 }
             rows.get((mat as usize - 1) * bands.len() + band).copied().unwrap_or(0.0)
@@ -1945,6 +1906,7 @@ fn cmd_fem(args: &[String]) -> rart_core::Result<()> {
 ///
 /// `[注意]` 文件里可能有**同名多行**（`mat_fitted.csv` 里就有两行 `ceiling`）：
 /// 这里**取第一行**并在读到重复名时打印提示，避免静默错位。
+#[cfg(feature = "eval")]
 fn load_material_csv(path: &str) -> rart_core::Result<(Vec<String>, Vec<f64>)> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读 {path}: {e}"))?;
     let mut names: Vec<String> = Vec::new();
@@ -1977,9 +1939,8 @@ fn load_material_csv(path: &str) -> rart_core::Result<(Vec<String>, Vec<f64>)> {
     Ok((names, vals))
 }
 
-/// 用一组模态的**指数和** EDC 拟合 T60（拟合区间 -5…-35 dB，与 ISO 3382 的 T30 同口径）。
-///
-/// `E(t) = Σ_n exp(-2 ζ_n ω_n t)`（等模态能量假设）。返回 `−60/斜率`。
+/// 用一组模态的**指数和** EDC 拟合 T60（委托给 `rart_core::modart::edc::fit_edc_checked` 统一 OLS 口径）。
+#[cfg(feature = "eval")]
 fn edc_t60(modes: &[rart_core::fem::Mode], damps: &[rart_core::fem::damping::ModeDamping],
            sel: &[usize], t_max: f64, fs: f64) -> f64 {
     let n = (t_max * fs) as usize;
@@ -1989,23 +1950,8 @@ fn edc_t60(modes: &[rart_core::fem::Mode], damps: &[rart_core::fem::damping::Mod
         let g = 2.0 * damps[i].zeta * w;
         for (k, ek) in e.iter_mut().enumerate() { *ek += (-g * (k as f64 / fs)).exp() }
     }
-    let e0 = e[0].max(1e-30);
-    let db: Vec<f64> = e.iter().map(|x| 10.0 * (x / e0).max(1e-30).log10()).collect();
-    // 找 -5 与 -35 dB 的时刻（线性插值）
-    let cross = |target: f64| -> Option<f64> {
-        for k in 1..n {
-            if db[k] <= target {
-                let (a, b) = (db[k - 1], db[k]);
-                let f = if (a - b).abs() > 1e-12 { (a - target) / (a - b) } else { 0.0 };
-                return Some((k as f64 - 1.0 + f) / fs)
-            }
-        }
-        None
-    };
-    match (cross(-5.0), cross(-35.0)) {
-        (Some(t1), Some(t2)) if t2 > t1 => 60.0 * (t2 - t1) / 30.0,
-        _ => f64::NAN,
-    }
+    let r = rart_core::modart::edc::fit_edc_checked(&e, fs, 0.9);
+    r.t30.or(r.t20).unwrap_or(f64::NAN)
 }
 
 /// `sabake early <mesh.obj> --src x,y,z --dst x,y,z [--materials csv] [--tau-max 0.08] [--no-angle]`
@@ -2013,6 +1959,7 @@ fn edc_t60(modes: &[rart_core::fem::Mode], damps: &[rart_core::fem::damping::Mod
 /// 一阶反射（`rart_core::sageo::early`）+ 逐带角度修正（`rart_core::absorption`）：
 /// 把每个 tap 的延迟 / 入射角 / 材质 / 6 个倍频程的反射幅值打出来，
 /// 并同时给出「不做角度修正（直接用 α_rand）」的对照，直接看差多少 dB。
+#[cfg(feature = "eval")]
 fn cmd_early(args: &[String]) -> rart_core::Result<()> {
     let mesh_path = args.get(1).ok_or("early 需要 <mesh.obj>")?;
     let m = rart_core::sageo::load_obj(std::path::Path::new(mesh_path)).map_err(|e| e.to_string())?;
@@ -2109,6 +2056,7 @@ fn cmd_early(args: &[String]) -> rart_core::Result<()> {
 ///
 /// **验收晚期场**：MoD-ART 极点尾的逐带 T60（从 `poles.json` 读）vs 同一套几何+材质
 /// 的 Sabine 统计尾。两者应当接近——这是「极点尾能不能替掉扩散尾」的判据。
+#[cfg(feature = "eval")]
 fn cmd_latet60(args: &[String]) -> rart_core::Result<()> {
     let bdir = std::path::Path::new(args.get(1).ok_or("latet60 需要 <bundle_dir>")?);
     let poles_txt = std::fs::read_to_string(bdir.join("poles.json"))
@@ -2186,7 +2134,7 @@ fn cmd_latet60(args: &[String]) -> rart_core::Result<()> {
 {:>8}{:>7}{:>14}{:>12}{:>12}{:>10}", "带(Hz)", "模态", "生产口径", "诊断:调和", "诊断:最慢", "Sabine");
     println!("  口径：{}（{}）", used.join(","),
              if acceptable { "可用" } else { "⛔ 不与 ISO 同口径，不可用于验收" });
-    for &(b, tp, ts, slow, cnt) in &rows {
+    for &(b, tp, ts, _slow, cnt) in &rows {
         println!("{:>8.0}{:>7}{:>14.3}{:>12.3}{:>12.3}{:>10.3}", bands[b], cnt,
                  if tp.is_finite() { tp } else { f64::NAN },
                  if t_diag_harm[b].is_finite() { t_diag_harm[b] } else { f64::NAN },

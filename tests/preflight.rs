@@ -21,7 +21,7 @@ fn box_mesh(per_edge: usize) -> Mesh {
              [0.0, 0.0, z], [x, 0.0, z], [x, y, z], [0.0, y, z]];
     // 外向绕序的四边形（从外面看逆时针）
     let quads = [[0usize, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [3, 7, 6, 2], [0, 4, 7, 3], [1, 2, 6, 5]];
-    let mut verts: Vec<[f64; 3]> = v.to_vec();
+    let verts: Vec<[f64; 3]> = v.to_vec();
     let mut tris: Vec<[usize; 3]> = Vec::new();
     for q in quads {
         // 翻绕序 ⇒ 朝内（房间的正确约定）
@@ -32,7 +32,7 @@ fn box_mesh(per_edge: usize) -> Mesh {
     let mut m = Mesh::default();
     let mut pid = 0u32;
     let n = per_edge.max(1);
-    let mut add = |p: [f64; 3], m: &mut Mesh| -> u32 {
+    let add = |p: [f64; 3], m: &mut Mesh| -> u32 {
         let id = (m.vertices.len() / 3) as u32;
         m.vertices.push(p[0] as f32); m.vertices.push(p[1] as f32); m.vertices.push(p[2] as f32);
         id

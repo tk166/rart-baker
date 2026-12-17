@@ -103,6 +103,7 @@ impl Rng {
         self.0 ^= self.0 >> 12; self.0 ^= self.0 << 25; self.0 ^= self.0 >> 27;
         ((self.0.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64) / ((1u64 << 53) as f64)
     }
+    #[allow(dead_code)]
     fn next_u(&mut self) -> u64 { self.0 ^= self.0 >> 12; self.0 ^= self.0 << 25; self.0 ^= self.0 >> 27; self.0.wrapping_mul(0x2545F4914F6CDD1D) }
 }
 
@@ -149,28 +150,23 @@ fn closest_on_segment(p: [f64; 3], q: [f64; 3], rcv: [f64; 3]) -> (f64, f64) {
     (u, dist)
 }
 
-/// **ISO 9613-1 空气吸收**（能量衰减系数 `m_b`，1/m）——这就是**老方法**的口径
-/// （`studio/tools/vm_raytrace.py::air_gain` / `vm_solve_materials.py::m_air` 同一公式）。
+/// **ISO 9613-1 空气吸收**（能量衰减系数 `m_b`，1/m）——单一真源委托给 `rart_core::phys::air`。
 ///
-/// `f_eval_khz_at`：取值频率在 `fc` 处传 1.0（BRAS 口径），在 `fc/√2` 处传 √2（raves 口径）。
-/// ⚠️ `[踩过]` 早期版本把"频段下边界"语义烘进函数体（内部再除 √2），导致参数静默失效；
-/// 这里显式要求调用方传比值。
+/// `at_ratio`：取值频率在 `fc` 处传 1.0（BRAS 口径），在 `fc/√2` 处传 √2（raves 口径）。
 pub fn air_m_iso(bands: &[f64], temperature_c: f64, humidity_pct: f64, at_ratio: f64) -> Vec<f64> {
-    let t = 273.15 + temperature_c;
-    let (pa, hr, t0, tow, pr) = (101.325f64, humidity_pct, 293.15f64, 273.16f64, 101.325f64);
-    let psat = pr * 10f64.powf(-6.8346 * (tow / t).powf(1.261) + 4.6151);
-    let h = hr * (psat / pa);
-    let fro = (pa / pr) * (24.0 + 4.04e4 * h * ((0.02 + h) / (0.391 + h)));
-    let frn = (pa / pr) * (t / t0).powf(-0.5)
-        * (9.0 + 280.0 * h * (-4.170 * ((t / t0).powf(-1.0 / 3.0) - 1.0)).exp());
-    bands.iter().map(|&fc| {
-        let fr = fc / at_ratio;
-        let x = 1.84e-11 * (pa / pr).powf(-1.0) * (t / t0).powf(0.5);
-        let y = 0.01275 * (-2239.1 / t).exp() * (fro + fr * fr / fro).recip();
-        let z = 0.1068 * (-3352.0 / t).exp() * (frn + fr * fr / frn).recip();
-        let db = 8.686 * fr * fr * (x + (t / t0).powf(-2.5) * (y + z));
-        db / (10.0 * std::f64::consts::LOG10_E)
-    }).collect()
+    let pressure_kpa = rart_core::phys::air::AirParams::default().pressure_kpa;
+    bands
+        .iter()
+        .map(|&fc| {
+            let fr = fc / at_ratio;
+            rart_core::phys::air::db_per_m_to_m(rart_core::phys::air::db_per_m(
+                fr,
+                humidity_pct,
+                temperature_c,
+                pressure_kpa,
+            ))
+        })
+        .collect()
 }
 
 /// 追踪：声源 → 房间 → 接收点能量直方图。
