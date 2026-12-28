@@ -573,6 +573,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
         ));
     }
     let t60 = t60_vs_analytic_with(&bundle, opts.air);
+    #[allow(deprecated)]
     let tilt = level_tilt(&bundle, opts.fs);
     Ok(BuildOutcome {
         bundle,
@@ -827,6 +828,8 @@ pub fn t60_vs_analytic_full(
 ///
 /// 绝对电平差一个源标定常数（比不了），但**带与带的比值**不受任何全局常数影响
 /// ⇒ 倾斜对上才说明量级可信。这是 M2 里唯一能拿产物直接验的能量判据。
+#[deprecated(note = "已于 2026-12-11 RAC 对拍证伪作废；仅留作历史对照")]
+#[allow(deprecated)]
 pub fn level_tilt(b: &Bundle, fs: f64) -> Vec<TiltRow> {
     use rart_core::room::absorption::N_BANDS;
     let (modal, _) = rart_core::room::late_summary::pole_bands_from_bundle(&b.poles, N_BANDS, fs);

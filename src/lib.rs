@@ -46,6 +46,7 @@ pub use iso3382::{aggregate, point_from_band_irs, point_from_band_irs_with, poin
                   point_from_ir_bands, BandParams, BandStat, PointParams,
                   BANDS as ISO_BANDS, BANDS_THIRD};
 pub use preflight::{Finding, Report as PreflightReport, Severity as PreSeverity};
+#[allow(deprecated)]
 pub use pipeline::{build, check_bundle, level_tilt, require_ok, t60_vs_analytic,
                    BuildOpts, BuildOutcome, Gate, Severity, T60Row, TiltRow, Verdict};
 pub use report::{BakeReport, BandMetric, Source};
