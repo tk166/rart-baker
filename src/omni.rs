@@ -101,27 +101,79 @@ pub fn simulate_dir_order_skip(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     order: u8, node_budget: usize, fresnel_edge: bool, skip_groups: &[usize],
 ) -> OmniIr {
+    simulate_dir_order_at_speed(mesh, absorber, src, rcv, fs, duration_s, dir, aim,
+        order, node_budget, fresnel_edge, skip_groups, 343.0)
+}
+
+/// Precomputed mesh acceleration structures reused across batch positions (`sim-rs-batch`).
+///
+/// Building `plane_groups`, BVH `Occluder`, `extract_edges_indexed`, and `triangle_components`
+/// once per mesh instead of once per `(src, rcv)` job eliminates ~45–115 ms/pos on complex halls
+/// (`CR3`/`CR4`) with zero change to simulation outputs.
+pub struct SceneAccel<'a> {
+    pub groups: Vec<early::PlaneGroup>,
+    pub occ: Occluder<'a>,
+    pub edges: Option<Vec<edges::Edge>>,
+    pub comp: Option<Vec<u32>>,
+}
+
+impl<'a> SceneAccel<'a> {
+    pub fn new(mesh: &'a MeshData, with_edges: bool) -> Self {
+        let groups = early::plane_groups(mesh, 0.5, 1e-3);
+        let occ = Occluder::new(mesh);
+        let (edges, comp) = if with_edges {
+            let e = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
+            let c = edges::triangle_components(mesh);
+            (Some(e), Some(c))
+        } else {
+            (None, None)
+        };
+        Self { groups, occ, edges, comp }
+    }
+}
+
+/// Specular and Fresnel paths with a common, positive sound speed in m/s.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_order_at_speed(
+    mesh: &MeshData, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    order: u8, node_budget: usize, fresnel_edge: bool, skip_groups: &[usize], c: f64,
+) -> OmniIr {
+    let accel = SceneAccel::new(mesh, false);
+    simulate_dir_order_at_speed_with(
+        mesh, &accel, absorber, src, rcv, fs, duration_s, dir, aim,
+        order, node_budget, fresnel_edge, skip_groups, c,
+    )
+}
+
+/// Same as [`simulate_dir_order_at_speed`], reusing precomputed [`SceneAccel`].
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_order_at_speed_with(
+    mesh: &MeshData, accel: &SceneAccel<'_>, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    order: u8, node_budget: usize, fresnel_edge: bool, skip_groups: &[usize], c: f64,
+) -> OmniIr {
+    assert!(c.is_finite() && c > 0.0);
     let _n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-    let groups = early::plane_groups(mesh, 0.5, 1e-3);
-    let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol: 1e-3 };
-    // BVH 建一次、查多次（建树是毫秒级）
-    let occ = Occluder::new(mesh);
-    let is = early::image_sources(&occ, mesh, &groups, src, rcv, &opts, order.max(1),
+    let groups = &accel.groups;
+    let opts = EarlyOpts { c, tau_max: duration_s, tol: 1e-3 };
+    let occ = &accel.occ;
+    let is = early::image_sources(occ, mesh, groups, src, rcv, &opts, order.max(1),
                                   if node_budget == 0 { 200_000 } else { node_budget });
     // 一阶：用带 Fresnel 修正的候选（高阶仍由 image_sources 给）
-    let (taps, fzs): (Vec<early::EarlyTap>, Vec<[f64; N_BANDS]>) = if order <= 1 {
-        let v = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, 1e-3, fresnel_edge, skip_groups);
-        (v.iter().map(|(t, _)| t.clone()).collect(), v.into_iter().map(|(_, f)| f).collect())
-    } else {
-        (is.taps, Vec::new())
-    };
+    // Higher orders must not remove first-order edge paths, nor duplicate
+    // a first-order mirror contribution already owned by a KA aperture.
+    let (taps, fzs): (Vec<_>, Vec<_>) = augment_reflections(
+        mesh, groups, occ, src, rcv, duration_s, opts.tol, fresnel_edge,
+        skip_groups, c, is.taps,
+    ).into_iter().unzip();
     let n = (duration_s * fs) as usize;
     let mut bands = vec![vec![0.0f64; n]; N_BANDS];
 
     // 直达：振幅 ∝ 1/r（单极子），逐带系数 1
     let d = sub(rcv, src);                       // ⚠️ 方向必须是 **源 → 听点**
     let r = norm(d);
-    let dly = r / 343.0;
+    let dly = r / c;
     let amp = 1.0 / r.max(1e-6);
     // ⚠️ `[踩过]` 这里原来写的是 `unit(sub(src, rcv))`（指向**声源**的反方向），
     // 于是直达查 DAF 查到的是正后方 ⇒ RS1 里多出 −5.7 dB 的假衰减。
@@ -174,11 +226,11 @@ pub fn simulate_dir_order_skip(
                 let amp = a * refl.scattered[b].max(0.0).sqrt() * g_emit[b];
                 for (off, w) in [(0isize, 1.0 - f), (1, f)] {
                     let i = i0 + off;
-                    if i >= 0 && (i as usize) < n { pw[b][i as usize] += (amp * w).powi(2) }
+                    if i >= 0 && (i as usize) < n { pw[b][i as usize] += amp * amp * w }
                 }
             }
         }
-        for b in 0..N_BANDS { for i in 0..n { if pw[b][i] > 0.0 { bands[b][i] += pw[b][i].sqrt() } } }
+        for b in 0..N_BANDS { for i in 0..n { if pw[b][i] > 0.0 { bands[b][i] = bands[b][i].hypot(pw[b][i].sqrt()).copysign(bands[b][i]) } } }
     }
     OmniIr { fs, bands, n_early: taps.len(), direct_s: dly, n_diffr: 0, nodes: is.nodes, truncated: is.truncated }
 }
@@ -240,7 +292,7 @@ fn simulate_dir_diff_full(
             d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true,
         });
     }
-    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[]);
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[], 343.0);
     let n_early = pure.len();
     for (t, fz) in &pure {
         let spec = absorber.specular_path(&t.path, &groups);
@@ -283,7 +335,28 @@ fn simulate_dir_diff_full(
     OmniIr { fs, bands, n_early, direct_s: r0 / 343.0, n_diffr: n_diff, nodes: 0, truncated: false }
 }
 
-/// 二次衍射中"一段"的 UTD 系数：`(|D|, arg(D))`。
+// Both WedgeGeom::bare and the BTM integral return Cartesian components.
+fn cascade(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+// Arrival carries the residual phase. The synthesizer supplies -omega * delay.
+fn residual_phase(field_phase: f64, frequency: f64, delay: f64) -> f64 {
+    field_phase + std::f64::consts::TAU * frequency * delay
+}
+
+// Unfolded ray runs from the final source image to the edge. Undo the
+// reflections in reverse order to recover the actual launch direction.
+fn launch_direction(mut ray: [f64; 3], chain: &[u32], groups: &[early::PlaneGroup]) -> [f64; 3] {
+    for &i in chain.iter().rev() {
+        let n = groups[i as usize].normal;
+        let dot = ray[0]*n[0] + ray[1]*n[1] + ray[2]*n[2];
+        for j in 0..3 { ray[j] -= 2.0 * dot * n[j]; }
+    }
+    unit(ray)
+}
+
+/// 二次衍射中一段的 UTD 系数 (Re D, Im D)。
 /// 用 `WedgeGeom` 的角度约定：以棱为参考，算 ps/q 与 q/pr 在垂直棱平面内的极角。
 fn double_edge_d(mesh: &MeshData, e: &edges::Edge, a: [f64; 3], q: [f64; 3], c: [f64; 3],
                   k: f64, s_eff: f64) -> (f64, f64) {
@@ -385,34 +458,57 @@ fn fresnel_edge_factor(v: f64) -> f64 {
 fn reflective_taps(
     mesh: &MeshData, groups: &[early::PlaneGroup], occ: &Occluder<'_>,
     src: [f64; 3], rcv: [f64; 3], duration_s: f64, tol: f64, fresnel_edge: bool,
-    skip_groups: &[usize],
+    skip_groups: &[usize], c: f64,
 ) -> Vec<(early::EarlyTap, [f64; N_BANDS])> {
-    let opts = EarlyOpts { c: 343.0, tau_max: duration_s, tol };
-    let mut out: Vec<(early::EarlyTap, [f64; N_BANDS])> = early::image_sources(
-        occ, mesh, groups, src, rcv, &opts, 1, 0).taps
+    let opts = EarlyOpts { c, tau_max: duration_s, tol };
+    let taps = early::image_sources(occ, mesh, groups, src, rcv, &opts, 1, 0).taps;
+    augment_reflections(mesh, groups, occ, src, rcv, duration_s, tol, fresnel_edge,
+        skip_groups, c, taps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn augment_reflections(
+    mesh: &MeshData, groups: &[early::PlaneGroup], occ: &Occluder<'_>,
+    src: [f64; 3], rcv: [f64; 3], duration_s: f64, tol: f64, fresnel_edge: bool,
+    skip_groups: &[usize], c: f64, taps: Vec<early::EarlyTap>,
+) -> Vec<(early::EarlyTap, [f64; N_BANDS])> {
+    let mut out: Vec<_> = taps
         .into_iter()
-        .filter(|t| !skip_groups.contains(&t.group))
+        .filter(|t| t.order > 1 || !skip_groups.contains(&t.group))
         .map(|t| (t, [1.0; N_BANDS])).collect();
     if !fresnel_edge { return out }
+    let policies = early::plane_group_side_policies(occ, mesh, groups, src);
     for (gi, g) in groups.iter().enumerate() {
         if skip_groups.contains(&gi) { continue }
         let n = g.normal;
         // ⚠️ 必须用**源镜像**与收点的连线求交（源/收都在面同侧时直连线不过平面）
         let ds = n[0] * src[0] + n[1] * src[1] + n[2] * src[2] - g.offset;
+        let dr = n[0] * rcv[0] + n[1] * rcv[1] + n[2] * rcv[2] - g.offset;
+        if ds * dr <= 0.0 || policies[gi].rejects_signed_dist(ds)
+            || policies[gi].rejects_signed_dist(dr) { continue }
         let s_img = [src[0] - 2.0 * ds * n[0], src[1] - 2.0 * ds * n[1], src[2] - 2.0 * ds * n[2]];
         let den = n[0] * (rcv[0] - s_img[0]) + n[1] * (rcv[1] - s_img[1]) + n[2] * (rcv[2] - s_img[2]);
         if den.abs() < 1e-12 { continue }
         let tpar = (g.offset - (n[0] * s_img[0] + n[1] * s_img[1] + n[2] * s_img[2])) / den;
-        if !(0.0..=1.0).contains(&tpar) { continue }
+        if !(tpar > 1e-9 && tpar < 1.0 - 1e-9) { continue }
         let x = [s_img[0] + tpar * (rcv[0] - s_img[0]),
                  s_img[1] + tpar * (rcv[1] - s_img[1]),
                  s_img[2] + tpar * (rcv[2] - s_img[2])];
         let d1 = norm(sub(x, src)); let d2 = norm(sub(rcv, x));
-        let tau = (d1 + d2) / 343.0;
-        if tau > duration_s { continue }
-        if out.iter().any(|(t, _)| (t.delay - tau).abs() < 1e-6) { continue }  // 按延迟去重
+        let tau = (d1 + d2) / c;
+        if tau > duration_s || d1 <= tol || d2 <= tol { continue }
+        let incidence = (ds.abs() / d1).clamp(0.0, 1.0).acos();
+        if out.iter().any(|(t, _)| t.order == 1 && t.group == gi) { continue }  // 只排除同一组已有的镜面路径
         if occ.blocked_ray(src, unit(sub(x, src)), 1e-9, d1 - tol, None) { continue }
         if occ.blocked_ray(x, unit(sub(rcv, x)), 1e-9, d2 - tol, None) { continue }
+        // Seam guard: prevent Fresnel-edge fallback from re-injecting a specular reflection blocked by a partition at `x`
+        let step_a = (tol * 1.5).min(0.25 * d1);
+        let step_b = (tol * 1.5).min(0.25 * d2);
+        let u_in = unit(sub(src, x));
+        let u_out = unit(sub(rcv, x));
+        let p_in = [x[0] + step_a * u_in[0], x[1] + step_a * u_in[1], x[2] + step_a * u_in[2]];
+        let p_out = [x[0] + step_b * u_out[0], x[1] + step_b * u_out[1], x[2] + step_b * u_out[2]];
+        if occ.blocked_excluding(p_in, p_out, None, &g.tris) { continue }
         let gap = distance_to_group(mesh, g, x);
         // ⚠️ 只有"反射点落在该面**附近**"才有 Fresnel 截断意义：
         // 用面的自身尺度 √area 做门槛（薄板的 25 mm 侧面 √area≈0.13 ⇒ 门槛 0.065，
@@ -421,15 +517,15 @@ fn reflective_taps(
         if gap > 0.5 * scale { continue }
         let fz: [f64; N_BANDS] = std::array::from_fn(|b| {
             if gap <= 0.0 { return 1.0 }
-            let lam = 343.0 / CENTERS[b];
+            let lam = c / CENTERS[b];
             let v = (2.0 / lam * (1.0 / d1.max(1e-6) + 1.0 / d2.max(1e-6))).sqrt() * gap;
             fresnel_edge_factor(v)
         });
         out.push((early::EarlyTap {
             delay: tau, direction: unit(sub(rcv, x)),
             spread_gain: 1.0 / (d1 * d2).sqrt(), image_gain: 1.0 / (d1 + d2).max(1e-12),
-            d1, d2, point: x, group: gi, incidence: 0.0,
-            material: g.material.clone(), path: vec![(gi as u32, 0.0)], order: 1,
+            d1, d2, point: x, group: gi, incidence,
+            material: g.material.clone(), path: vec![(gi as u32, incidence)], order: 1,
             edge_gap_m: gap,
         }, fz));
     }
@@ -528,7 +624,106 @@ const CENTERS: [f64; N_BANDS] = rart_core::room::absorption::OCTAVE_CENTERS_HZ;
 pub fn synth_coherent(
     arrivals: &[Arrival], bands: &mut [Vec<f64>], fs: f64, n: usize, window_s: f64,
 ) {
-    // ── 先做**不相干**（散射）：按功率逐样本累加，最后开方
+    let synth_mode = std::env::var("OMNI_SYNTH_MODE").unwrap_or_default();
+    if synth_mode.eq_ignore_ascii_case("bandpass") || synth_mode.eq_ignore_ascii_case("fft") {
+        synth_bandpass_fft(arrivals, bands, fs, n);
+        return;
+    }
+    let win_mode = std::env::var("OMNI_WIN_MODE").unwrap_or_default();
+    let band_windows = if win_mode.eq_ignore_ascii_case("band") || win_mode.eq_ignore_ascii_case("octave") {
+        // Physical octave coherence time T_coh(f_c) = 1 / Delta_f = sqrt(2) / f_c.
+        // If OMNI_WIN_MS is explicitly set, scale from that 1 kHz base; else use 1.414 ms at 1 kHz.
+        let base_1k = if std::env::var("OMNI_WIN_MS").is_ok() { window_s } else { std::f64::consts::SQRT_2 * 1e-3 };
+        let max_win_s = std::env::var("OMNI_WIN_MAX_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(3.5) * 1e-3;
+        std::array::from_fn(|b| (base_1k * 1000.0 / CENTERS[b]).clamp(0.35e-3, max_win_s))
+    } else {
+        [window_s; N_BANDS]
+    };
+    let default_sub = if win_mode.eq_ignore_ascii_case("band") || win_mode.eq_ignore_ascii_case("octave") { 9 } else { 1 };
+    let n_sub: usize = std::env::var("OMNI_SUBBANDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&k| (1..=65).contains(&k))
+        .unwrap_or(default_sub);
+    synth_coherent_band_windows(arrivals, bands, fs, n, band_windows, n_sub);
+}
+
+/// Coherent synthesis with `n_sub` log-spaced sub-frequencies per octave band (`n_sub = 1` = center frequency)
+/// and a uniform cluster window `window_s`.
+pub fn synth_coherent_subbands(
+    arrivals: &[Arrival], bands: &mut [Vec<f64>], fs: f64, n: usize, window_s: f64, n_sub: usize,
+) {
+    synth_coherent_band_windows(arrivals, bands, fs, n, [window_s; N_BANDS], n_sub);
+}
+
+/// Coherent synthesis with per-band cluster windows `window_s[b]` and `n_sub` log-spaced sub-frequencies
+/// per octave band. Each arrival carries its propagation-phase-free residual phase `ph[b]`, so the
+/// propagation phase `-2π f_{b,j} d` is counted strictly once per sub-frequency.
+pub fn synth_coherent_band_windows(
+    arrivals: &[Arrival], bands: &mut [Vec<f64>], fs: f64, n: usize, window_s: [f64; N_BANDS], n_sub: usize,
+) {
+    let ns = n_sub.max(1);
+    let mut sub_mul = Vec::with_capacity(ns);
+    for j in 0..ns {
+        let u = if ns == 1 { 0.0 } else { (j as f64 + 0.5) / ns as f64 - 0.5 };
+        sub_mul.push(2.0_f64.powf(u));
+    }
+    // ── 先处理**相干**（直达/镜面/衍射）：窗内逐子频点复数求和，带内按功率平均
+    for b in 0..N_BANDS {
+        let win_b = window_s[b];
+        let mut v: Vec<(f64, f64, f64)> = arrivals.iter()
+            .filter(|a| a.coherent)
+            .map(|a| (a.d, a.amp[b], a.ph[b]))
+            .filter(|(_, a, _)| *a > 0.0)
+            .collect();
+        v.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let w0 = 2.0 * std::f64::consts::PI * CENTERS[b];
+        let mut k = 0usize;
+        while k < v.len() {
+            let mut m = k;
+            while m + 1 < v.len() && v[m + 1].0 - v[k].0 <= win_b { m += 1 }
+            let (mut esum, mut wsum) = (0.0f64, 0.0f64);
+            for &(d, a, _) in &v[k..=m] {
+                let e = a * a;
+                esum += e;
+                wsum += e * d;
+            }
+            let mag = if ns == 1 {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for &(d, a, ph) in &v[k..=m] {
+                    let ang = ph - w0 * d;
+                    re += a * ang.cos();
+                    im += a * ang.sin();
+                }
+                (re * re + im * im).sqrt()
+            } else {
+                let mut p_acc = 0.0f64;
+                for &mul in &sub_mul {
+                    let w = w0 * mul;
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for &(d, a, ph) in &v[k..=m] {
+                        let ang = ph - w * d;
+                        re += a * ang.cos();
+                        im += a * ang.sin();
+                    }
+                    p_acc += re * re + im * im;
+                }
+                (p_acc / ns as f64).sqrt()
+            };
+            let dmean = if esum > 0.0 { wsum / esum } else { v[k].0 };
+            if mag > 0.0 { splat(bands, fs, dmean, { let mut g = [0.0; N_BANDS]; g[b] = mag; g }, n) }
+            k = m + 1;
+        }
+    }
+    // ── 再做**不相干**（散射）：按功率逐样本累加，最后开方
+    add_incoherent_scatter(arrivals, bands, fs, n);
+}
+
+fn add_incoherent_scatter(arrivals: &[Arrival], bands: &mut [Vec<f64>], fs: f64, n: usize) {
     for b in 0..N_BANDS {
         let mut pw = vec![0.0f64; n];
         for a in arrivals.iter().filter(|a| !a.coherent) {
@@ -539,40 +734,129 @@ pub fn synth_coherent(
             let f = pos - i0 as f64;
             for (off, w) in [(0isize, 1.0 - f), (1, f)] {
                 let i = i0 + off;
-                if i >= 0 && (i as usize) < n { pw[i as usize] += (amp * w).powi(2) }
+                if i >= 0 && (i as usize) < n { pw[i as usize] += amp * amp * w }
             }
         }
-        for i in 0..n { if pw[i] > 0.0 { bands[b][i] += pw[i].sqrt() } }
+        for i in 0..n { if pw[i] > 0.0 { bands[b][i] = bands[b][i].hypot(pw[i].sqrt()).copysign(bands[b][i]) } }
     }
-    // ── 再处理**相干**（直达/镜面/衍射）：窗内复数求和
+}
+
+/// Exact radix-2 in-place inverse FFT: `x[t] = (1/N) * sum_k X[k] * exp(+j 2*pi k t / N)`.
+fn ifft_radix2_inplace(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = std::f64::consts::TAU / len as f64; // +2pi/len for IFFT
+        let (wlen_im, wlen_re) = ang.sin_cos();
+        let half = len >> 1;
+        let mut i = 0;
+        while i < n {
+            let (mut wr, mut wi) = (1.0f64, 0.0f64);
+            for k in 0..half {
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+                let nwr = wr * wlen_re - wi * wlen_im;
+                wi = wr * wlen_im + wi * wlen_re;
+                wr = nwr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    let inv_n = 1.0 / n as f64;
+    for x in re.iter_mut() { *x *= inv_n; }
+    for x in im.iter_mut() { *x *= inv_n; }
+}
+
+/// Exact Fourier octave-band coherent waveform synthesis (`OMNI_SYNTH_MODE=bandpass`).
+///
+/// For each octave band `b` (`[f_c/sqrt(2), f_c*sqrt(2)]`), synthesizes the exact frequency-domain
+/// coherent sum `H_b(f_k) = sum_m a_m[b] * exp(j * (ph_m[b] - 2*pi*f_k*d_m))` across all FFT bins
+/// in band `b` and transforms back to time domain via radix-2 IFFT.
+///
+/// Advantages over fixed-window sparse clustering:
+/// - No arbitrary clustering window: coherence time `T_coh = sqrt(2)/f_c` emerges naturally
+///   (125 Hz wavelets interfere coherently over ~8-11 ms while 4 kHz retains ~0.35 ms time resolution).
+/// - Exact continuous fractional delay (`exp(-j 2*pi f d)`): eliminates 2-point linear `splat` bias.
+/// - Single propagation phase per frequency bin; exact Parseval band-energy equivalence.
+pub fn synth_bandpass_fft(arrivals: &[Arrival], bands: &mut [Vec<f64>], fs: f64, n: usize) {
+    if n == 0 || fs <= 0.0 { return; }
+    let nfft = (n * 2).next_power_of_two().max(4096);
+    let df = fs / nfft as f64;
+    let sqrt2 = std::f64::consts::SQRT_2;
+
+    let mut re = vec![0.0f64; nfft];
+    let mut im = vec![0.0f64; nfft];
+
     for b in 0..N_BANDS {
-        let mut v: Vec<(f64, f64, f64)> = arrivals.iter()
-            .filter(|a| a.coherent)
+        let coh: Vec<(f64, f64, f64)> = arrivals.iter()
+            .filter(|a| a.coherent && a.amp[b] > 0.0)
             .map(|a| (a.d, a.amp[b], a.ph[b]))
-            .filter(|(_, a, _)| *a > 0.0)
             .collect();
-        v.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let w = 2.0 * std::f64::consts::PI * CENTERS[b];
-        let mut k = 0usize;
-        while k < v.len() {
-            let mut m = k;
-            while m + 1 < v.len() && v[m + 1].0 - v[k].0 <= window_s { m += 1 }
-            // 复数求和
-            let (mut re, mut im, mut esum, mut wsum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-            for &(d, a, ph) in &v[k..=m] {
-                let ang = ph - w * d;
-                re += a * ang.cos();
-                im += a * ang.sin();
-                let e = a * a;
-                esum += e;
-                wsum += e * d;
+        if coh.is_empty() { continue; }
+        re.fill(0.0);
+        im.fill(0.0);
+        let f_lo = CENTERS[b] / sqrt2;
+        let f_hi = CENTERS[b] * sqrt2;
+        // Flat passband across [f_lo, f_hi] with smooth raised-cosine skirts (+/-25% of band edge)
+        // so time-domain wavelet tails decay as 1/t^3 (no brick-wall ringing or truncation loss).
+        let f_lo_s = f_lo * 0.75;
+        let f_hi_s = (f_hi * 1.25).min(0.49 * fs);
+        let k_lo = ((f_lo_s / df).ceil() as usize).max(1);
+        let k_hi = ((f_hi_s / df).floor() as usize).min(nfft / 2 - 1);
+        for k in k_lo..=k_hi {
+            let f = k as f64 * df;
+            let taper = if f < f_lo {
+                let u = ((f - f_lo_s) / (f_lo - f_lo_s).max(1e-9)).clamp(0.0, 1.0);
+                0.5 - 0.5 * (std::f64::consts::PI * u).cos()
+            } else if f > f_hi {
+                let u = ((f_hi_s - f) / (f_hi_s - f_hi).max(1e-9)).clamp(0.0, 1.0);
+                0.5 - 0.5 * (std::f64::consts::PI * u).cos()
+            } else {
+                1.0
+            };
+            if taper <= 0.0 { continue; }
+            let w = std::f64::consts::TAU * f;
+            let (mut sr, mut si) = (0.0f64, 0.0f64);
+            for &(d, a, ph) in &coh {
+                let (s, c) = (ph - w * d).sin_cos();
+                sr += a * c;
+                si += a * s;
             }
-            let mag = (re * re + im * im).sqrt();
-            let dmean = if esum > 0.0 { wsum / esum } else { v[k].0 };
-            if mag > 0.0 { splat(bands, fs, dmean, { let mut g = [0.0; N_BANDS]; g[b] = mag; g }, n) }
-            k = m + 1;
+            sr *= taper;
+            si *= taper;
+            re[k] = sr;
+            im[k] = si;
+            // Conjugate symmetry for real time-domain impulse response
+            re[nfft - k] = sr;
+            im[nfft - k] = -si;
+        }
+        ifft_radix2_inplace(&mut re, &mut im);
+        for i in 0..n {
+            bands[b][i] += re[i];
         }
     }
+    add_incoherent_scatter(arrivals, bands, fs, n);
 }
 
 /// **通用便宜解 + 相干叠加**：镜像展开 → 单次衍射（复数 UTD）→ 相干求和。
@@ -583,13 +867,18 @@ pub fn synth_coherent(
 /// 用于自由场/板阵列类场景（`sim-rs`）：`m_b` 与房间侧用**同一个** ISO 9613-1 公式，
 /// 这样"统一口径"不是靠人肉约定。
 pub fn apply_air(ir: &mut OmniIr, m: &[f64; N_BANDS]) {
+    apply_air_at_speed(ir, m, 343.0)
+}
+
+/// Convert sample time back to distance using the simulation speed.
+pub fn apply_air_at_speed(ir: &mut OmniIr, m: &[f64; N_BANDS], c: f64) {
     let n = ir.bands.first().map(|b| b.len()).unwrap_or(0);
     for b in 0..N_BANDS {
         let mb = m[b];
         if mb <= 0.0 { continue }
         // 逐样本按"该样本对应的时间 × c"近似路程：自由场里 t·c 即路程
         for i in 0..n {
-            let dist = i as f64 / ir.fs * 343.0;
+            let dist = i as f64 / ir.fs * c;
             ir.bands[b][i] *= (-mb * dist).exp();
         }
     }
@@ -624,7 +913,7 @@ pub fn simulate_dir_diff_patch_self(
             d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true,
         });
     }
-    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[]);
+    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[], 343.0);
     let n_early = pure.len();
     for (t, fz) in &pure {
         let spec = absorber.specular_path(&t.path, &groups);
@@ -685,6 +974,19 @@ pub fn simulate_dir_diff_general(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     max_k: u8, min_excess: f64, lit_ok: bool,
 ) -> OmniIr {
+    let accel = SceneAccel::new(mesh, true);
+    simulate_dir_diff_general_with(
+        mesh, &accel, absorber, src, rcv, fs, duration_s, dir, aim, max_k, min_excess, lit_ok,
+    )
+}
+
+/// Same as [`simulate_dir_diff_general`], reusing precomputed [`SceneAccel`] (groups, BVH, edges, components).
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_diff_general_with(
+    mesh: &MeshData, accel: &SceneAccel<'_>, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    max_k: u8, min_excess: f64, lit_ok: bool,
+) -> OmniIr {
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let dbg_omni = std::env::var("OMNI_DEBUG").is_ok();
     let dbg_omni2 = std::env::var("OMNI_DEBUG2").is_ok();
@@ -692,23 +994,27 @@ pub fn simulate_dir_diff_general(
     let legacy_vis = std::env::var("OMNI_LEGACY_VIS").is_ok();
     // ── 进度埋点（`EVAL14`）：默认静默，`RART_PROGRESS=1` 时每阶段打一行
     let mut rep = rart_core::progress::Reporter::new("sim");
-    let groups = {
-        let mut st = rep.stage("plane_groups", None);
-        let g = early::plane_groups(mesh, 0.5, 1e-3);
-        st.done_force(g.len() as u64, "groups");
-        g
+    let groups = &accel.groups;
+    let occ = &accel.occ;
+    let owned_edges;
+    let ed: &[edges::Edge] = match accel.edges.as_deref() {
+        Some(e) => e,
+        None => {
+            owned_edges = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
+            &owned_edges
+        }
     };
-    let occ = Occluder::new(mesh);
-    // `EVAL13 §11`：junction 候选表用 BVH 预计算（broad phase），窄相位代码不变
-    let ed = {
-        let mut st = rep.stage("edges", None);
-        let e = edges::extract_edges_indexed(mesh, 20.0, occ.bvh(), 1e-3);
-        st.done_force(e.len() as u64, "diffracting_edges");
-        e
+    let owned_comp;
+    let comp: &[u32] = match accel.comp.as_deref() {
+        Some(c) => c,
+        None => {
+            owned_comp = edges::triangle_components(mesh);
+            &owned_comp
+        }
     };
-    let comp = edges::triangle_components(mesh);   // 连通体：一次算、全网格复用
     rep.note("prepared", "ready");
     let tol = 1e-3;
+    let max_len = duration_s * 343.0;
     let mut arrivals: Vec<Arrival> = Vec::new();
     let zero = [0.0f64; N_BANDS];
 
@@ -716,22 +1022,29 @@ pub fn simulate_dir_diff_general(
     let d0 = sub(rcv, src);
     let r0 = norm(d0);
     if !occ.blocked_ray(src, unit(d0), 1e-9, r0 - tol, None) {
-        let g = dir.gain(unit(d0), aim);
-        arrivals.push(Arrival { d: r0 / 343.0, amp: std::array::from_fn(|b| g[b] / r0.max(1e-6)), ph: zero, coherent: true });
+        let gc = dir.gain_complex(unit(d0), aim);
+        arrivals.push(Arrival {
+            d: r0 / 343.0,
+            amp: std::array::from_fn(|b| gc[b].0.hypot(gc[b].1) / r0.max(1e-6)),
+            ph: std::array::from_fn(|b| gc[b].1.atan2(gc[b].0)),
+            coherent: true,
+        });
     }
 
     // ── 纯镜面反射（一阶）：**有限面 Fresnel 修正**（见 reflective_taps）
-    let pure = reflective_taps(mesh, &groups, &occ, src, rcv, duration_s, tol, true, &[]);
+    let pure = reflective_taps(mesh, groups, occ, src, rcv, duration_s, tol, true, &[], 343.0);
     let mut n_early = pure.len();
     for (t, fz) in &pure {
-        let spec = absorber.specular_path(&t.path, &groups);
-        let g = dir.gain(unit(sub(t.point, src)), aim);
+        let spec = absorber.specular_path(&t.path, groups);
+        let gc = dir.gain_complex(unit(sub(t.point, src)), aim);
+        let g: [f64; N_BANDS] = std::array::from_fn(|b| gc[b].0.hypot(gc[b].1));
         let a = t.image_gain;
 
         arrivals.push(Arrival {
             d: t.delay,
             amp: std::array::from_fn(|b| spec[b] * a * g[b] * fz[b]),
-            ph: zero, coherent: true,
+            ph: std::array::from_fn(|b| gc[b].1.atan2(gc[b].0)),
+            coherent: true,
         });
         // ── **散射（档 2）**：Lambert 子 tap，能量口径 = (1−α)·s，不相干
         //
@@ -752,8 +1065,8 @@ pub fn simulate_dir_diff_general(
     }
 
     // ── 衍射（含镜像对）：复数 UTD 系数
-    let srcs = images_of(src, &groups, max_k);
-    let rcvs = images_of(rcv, &groups, max_k);
+    let srcs = images_of(src, groups, max_k);
+    let rcvs = images_of(rcv, groups, max_k);
     let mut n_diff = 0usize;
     // ⭐ 真正的墙在这儿：`srcs × rcvs` 个组合，每个都要跑一遍全棱枚举
     let n_combos = (srcs.len() * rcvs.len()) as u64;
@@ -768,6 +1081,7 @@ pub fn simulate_dir_diff_general(
     for (si, sg) in &srcs {
         for (ri, rg) in &rcvs {
             combo_i += 1;
+            if norm(sub(*ri, *si)) > max_len { continue }
             let mut exclude: Vec<u32> = Vec::new();
             for gi in sg.iter().chain(rg.iter()) {
                 if let Some(g) = groups.get(*gi as usize) { exclude.extend_from_slice(&g.tris) }
@@ -784,19 +1098,47 @@ pub fn simulate_dir_diff_general(
             }
             let require_shadow = !lit_ok && sg.is_empty() && rg.is_empty();
             let check = |q: [f64; 3]| -> bool {
-                chain_feasible(&groups, mesh, &occ, sg, src, q, tol)
-                    && chain_feasible(&groups, mesh, &occ, rg, rcv, q, tol)
+                chain_feasible(groups, mesh, occ, sg, src, q, tol)
+                    && chain_feasible(groups, mesh, occ, rg, rcv, q, tol)
             };
             // ⚠️ `[2026-12-14]` **统一可见性口径（两集分离）**：阴影门只排除"镜像链用到的反射面"，
             //    衍射段可见性额外排除**棱所属连通体**（否则箱体的另一半顶面三角会挡住它自己的棱）。
             //    这正是 `--diff-patch-self`（能找 RS6 顶棱、不能叠镜像链）与 `--diffraction`
             //    （能叠镜像链、丢顶棱）两套互斥口径的病根。见 `edges::diffraction_paths_unified`。
             let paths = if legacy_vis {
-                edges::diffraction_paths_checked(&occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &check)
+                edges::diffraction_paths_checked(occ, ed, *si, *ri, min_excess, &exclude, require_shadow, &check)
             } else {
-                edges::diffraction_paths_unified(&occ, &ed, *si, *ri, min_excess, &exclude, require_shadow, &comp, &check)
+                // Unified visibility rejects interior-penetration and junction paths via wedge sector
+                // and real occlusion; keep shadow-boundary paths where excess -> 0.
+                edges::diffraction_paths_unified_max_len(occ, ed, *si, *ri, 0.0, max_len, &exclude, require_shadow, comp, &check)
             };
             for pth in &paths {
+                let e_edge = &ed[pth.edge];
+                // Exact grazing shadow-boundary weight (0.5): when a ray grazes a convex wedge face
+                // (phi ≈ 0 or nπ) AND shifting slightly into the face hits an upstream/downstream
+                // occluding edge, the ray lies right on that edge's shadow boundary where BTM passes
+                // through zero, so single-edge UTD must carry the 0.5 shadow-boundary limit.
+                let mut sb_weight = 1.0f64;
+                if !e_edge.boundary && e_edge.convex {
+                    let max_phi = e_edge.wedge_n * std::f64::consts::PI;
+                    let skip = Some((e_edge.t1, e_edge.t2));
+                    let grazing_n = |phi: f64| -> Option<[f64; 3]> {
+                        if phi <= 1e-5 { Some(e_edge.n1) }
+                        else if (max_phi - phi).abs() <= 1e-5 { Some(e_edge.n2) }
+                        else { None }
+                    };
+                    for (end_pt, phi) in [(*si, pth.phi_s), (*ri, pth.phi_r)] {
+                        if let Some(ng) = grazing_n(phi) {
+                            let seg_len = norm(sub(pth.point, end_pt));
+                            let eps = 1e-5_f64.min(0.01 * seg_len);
+                            let p_in = [end_pt[0] - eps * ng[0], end_pt[1] - eps * ng[1], end_pt[2] - eps * ng[2]];
+                            let q_in = [pth.point[0] - eps * ng[0], pth.point[1] - eps * ng[1], pth.point[2] - eps * ng[2]];
+                            if occ.blocked_excluding(p_in, q_in, skip, &exclude) {
+                                sb_weight *= 0.5;
+                            }
+                        }
+                    }
+                }
                 let geo = rart_core::render::diffraction::WedgeGeom {
                     n: pth.wedge_n, s: pth.s, r: pth.r, phi_s: pth.phi_s, phi_r: pth.phi_r,
                     sin2_beta0: pth.sin2_beta0,
@@ -805,16 +1147,17 @@ pub fn simulate_dir_diff_general(
                     // 两者差 0.4–2.3 dB 是**物理差异**，见 EVAL01 §34。
                     reflection_sign: 1.0,
                 };
-                // 发射方向 = 源 → 衍射点（指向性按它取）
-                let g_emit = dir.gain(unit(sub(pth.point, src)), aim);
+                let gc_emit = dir.gain_complex(launch_direction(sub(pth.point, *si), sg, &groups), aim);
                 let mut amp = [0.0f64; N_BANDS];
                 let mut ph = [0.0f64; N_BANDS];
                 for b in 0..N_BANDS {
                     let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
                     let (re, im) = geo.diffracted_over_free(k);
                     let mag = (re * re + im * im).sqrt();
-                    amp[b] = mag / pth.length.max(1e-6) * refl[b] * g_emit[b];
-                    ph[b] = im.atan2(re);
+                    let g_mag = gc_emit[b].0.hypot(gc_emit[b].1);
+                    let g_ph = gc_emit[b].1.atan2(gc_emit[b].0);
+                    amp[b] = mag / pth.length.max(1e-6) * refl[b] * g_mag * sb_weight;
+                    ph[b] = im.atan2(re) + g_ph;
                 }
                 if dbg_omni2 {
                     let p0 = sub(pth.point, src);
@@ -868,39 +1211,107 @@ pub fn simulate_dir_diff_general(
     //      （第二条棱落在第一楔的材料扇区）⇒ 说明适用范围比原设想窄。
     // 因此**默认关闭**，只用于继续排查。开启：
     //   OMNI_DOUBLE=<max_pair_dist> OMNI_DOUBLE_MODE=btm
-    let btm_mode = std::env::var("OMNI_DOUBLE_MODE").ok().as_deref() == Some("btm");
-    if dpair > 0.0 && btm_mode {
-        let pairs = rart_core::geom::parallel2d::parallel_pairs(mesh, &ed, src, rcv, 1e-3);
+    let mode = std::env::var("OMNI_DOUBLE_MODE").unwrap_or_default();
+    if dpair > 0.0 && matches!(mode.as_str(), "btm" | "btm-images") {
+        // Optional single reflection on each side of the edge pair. Only
+        // real (folded) segments are visibility tested for reflected paths.
+        let depth = usize::from(mode == "btm-images");
         let mut nd = 0usize;
         let mut n_invalid = 0usize;
-        for p in &pairs {
-            if !p.valid { n_invalid += 1; continue }
-            if p.d0 > dpair { continue }
-            let g = rart_core::render::double_diffraction::DoubleGeom::from_pair(p);
-            // 网格步长：`[实测]` 薄屏要求 dz ≲ d0（EVAL15 §10.3）⇒ 取二者更细
-            let dz = rart_core::render::double_diffraction::grid_step(CENTERS[N_BANDS - 1])
-                .min(p.d0.max(1e-4) / 4.0);
-            let mid1_emit = [0.5 * (ed[p.e1].a[0] + ed[p.e1].b[0]),
-                             0.5 * (ed[p.e1].a[1] + ed[p.e1].b[1]),
-                             0.5 * (ed[p.e1].a[2] + ed[p.e1].b[2])];
-            let g_emit = dir.gain(unit(sub(mid1_emit, src)), aim);
-            let mut amp = [0.0f64; N_BANDS];
-            let mut ph = [0.0f64; N_BANDS];
-            // 总路径（用于给 Arrival 一个时刻）：两条棱的中点各取一次近似
-            for b in 0..N_BANDS {
-                let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
-                let (re, im) = g.integrate_segment(k, p.z1, p.z2, dz);
-                amp[b] = (re * re + im * im).sqrt() * g_emit[b];
-                ph[b] = im.atan2(re);
+        let mut integrate_pair = |si: [f64; 3], sg: &[u32], ri: [f64; 3], rg: &[u32]| {
+            let pairs = rart_core::geom::parallel2d::directed_parallel_pairs(mesh, &ed, si, ri, 1e-3);
+            for p in &pairs {
+                if !p.valid { n_invalid += 1; continue }
+                if p.d0 > dpair { continue }
+                let (e1, e2) = (&ed[p.e1], &ed[p.e2]);
+                // This integral uses one common wedge exponent.
+                if (e1.wedge_n - e2.wedge_n).abs() > 1e-6 { continue }
+                let mut g = rart_core::render::double_diffraction::DoubleGeom::from_pair(p);
+                // Unfold the three legs along the common edge axis. Visibility
+                // is tested at the stationary ray, not at arbitrary midpoints.
+                let span = p.r_s + p.d0 + p.r_r;
+                let at = |s: f64, bounds: (f64, f64)| {
+                    let z = (p.z_s + (p.z_r - p.z_s) * s / span).clamp(bounds.0, bounds.1);
+                    std::array::from_fn(|i| e1.dir[i] * z)
+                };
+                let t1: [f64; 3] = at(p.r_s, p.z1);
+                let t2: [f64; 3] = at(p.r_s + p.d0, p.z2);
+                let z0: f64 = (0..3).map(|i| (e2.a[i] - e1.a[i]) * e1.dir[i]).sum();
+                let q1 = std::array::from_fn(|i| e1.a[i] + t1[i]);
+                let q2 = std::array::from_fn(|i| e2.a[i] + t2[i] - z0 * e1.dir[i]);
+                let blocked = |a, b| {
+                    let d = sub(b, a);
+                    norm(d) <= 2.0 * tol || occ.blocked_ray(a, unit(d), tol, norm(d) - tol, None)
+                };
+                let on_face = |phi: f64| phi.abs() < 1e-6
+                    || (phi - std::f64::consts::PI / p.nu).abs() < 1e-6;
+                let grazing_link = e1.convex && e2.convex && comp[e1.t1] == comp[e2.t1]
+                    && on_face(p.th_a1) && on_face(p.th_b2);
+                let mid_blocked = if grazing_link {
+                    let n_g = if p.th_a1.abs() < 1e-6 { e1.n1 } else { e1.n2 };
+                    let eps = 1e-5_f64.min(0.01 * norm(sub(q2, q1)));
+                    let q1n = [q1[0] + eps * n_g[0], q1[1] + eps * n_g[1], q1[2] + eps * n_g[2]];
+                    let q2n = [q2[0] + eps * n_g[0], q2[1] + eps * n_g[1], q2[2] + eps * n_g[2]];
+                    blocked(q1n, q2n)
+                } else {
+                    blocked(q1, q2)
+                };
+                if edges::junction_with_candidates(e1, mesh, q1, tol).is_some()
+                    || edges::junction_with_candidates(e2, mesh, q2, tol).is_some()
+                    || mid_blocked
+                    || (if sg.is_empty() { blocked(src, q1) } else {
+                        !chain_feasible(&groups, mesh, &occ, sg, src, q1, tol)
+                    })
+                    || (if rg.is_empty() { blocked(q2, rcv) } else {
+                        !chain_feasible(&groups, mesh, &occ, rg, rcv, q2, tol)
+                    }) {
+                    n_invalid += 1;
+                    continue;
+                }
+                // Half weight for a grazing link on the same connected rigid face.
+                if grazing_link {
+                    g.weight = 0.5;
+                }
+                // 网格步长：`[实测]` 薄屏要求 dz ≲ d0（EVAL15 §10.3）⇒ 取二者更细
+                let dz = rart_core::render::double_diffraction::grid_step(CENTERS[N_BANDS - 1])
+                    .min(p.d0.max(1e-4) / 4.0);
+                let gc_emit = dir.gain_complex(launch_direction(sub(q1, si), sg, &groups), aim);
+                let mut g_emit: [f64; N_BANDS] = std::array::from_fn(|b| gc_emit[b].0.hypot(gc_emit[b].1));
+                let g_ph: [f64; N_BANDS] = std::array::from_fn(|b| gc_emit[b].1.atan2(gc_emit[b].0));
+                for (chain, ray) in [(sg, unit(sub(q1, si))), (rg, unit(sub(q2, ri)))] {
+                    for &gi in chain {
+                        let group = &groups[gi as usize];
+                        let cos = (0..3).map(|i| group.normal[i] * ray[i]).sum::<f64>();
+                        let theta = cos.abs().min(1.0).acos();
+                        let mat = absorber.index_of(&group.material);
+                        for (b, gain) in g_emit.iter_mut().enumerate() {
+                            let a = absorber.alpha_banded(mat, b, theta).clamp(0.0, 1.0);
+                            let sc = absorber.scatter_band(mat, b).clamp(0.0, 1.0);
+                            *gain *= ((1.0 - a) * (1.0 - sc)).sqrt();
+                        }
+                    }
+                }
+                let mut amp = [0.0f64; N_BANDS];
+                let mut ph = [0.0f64; N_BANDS];
+                let k0 = std::f64::consts::TAU * CENTERS[0] / 343.0;
+                let fields = g.integrate_octaves::<N_BANDS>(k0, p.z1, p.z2, dz);
+                for (b, (re, im)) in fields.into_iter().enumerate() {
+                    amp[b] = (re * re + im * im).sqrt() * g_emit[b];
+                    ph[b] = im.atan2(re) + g_ph[b];
+                }
+                let len = norm(sub(q1, si)) + norm(sub(q2, q1)) + norm(sub(ri, q2));
+                let delay = len / 343.0;
+                for b in 0..N_BANDS {
+                    ph[b] = residual_phase(ph[b], CENTERS[b], delay);
+                }
+                arrivals.push(Arrival { d: delay, amp, ph, coherent: true });
+                nd += 1;
             }
-            // 时刻取"源→棱1中点→棱2中点→收"的折线长度（与实际积分峰差在 ms 内）
-            let m1 = mid1_emit;
-            let m2 = [0.5 * (ed[p.e2].a[0] + ed[p.e2].b[0]),
-                      0.5 * (ed[p.e2].a[1] + ed[p.e2].b[1]),
-                      0.5 * (ed[p.e2].a[2] + ed[p.e2].b[2])];
-            let len = norm(sub(m1, src)) + norm(sub(m2, m1)) + norm(sub(rcv, m2));
-            arrivals.push(Arrival { d: len / 343.0, amp, ph, coherent: true });
-            nd += 1;
+        };
+        for (si, sg) in srcs.iter().filter(|(_, path)| path.len() <= depth) {
+            for (ri, rg) in rcvs.iter().filter(|(_, path)| path.len() <= depth) {
+                integrate_pair(*si, sg, *ri, rg);
+            }
         }
         n_diff += nd;
         if std::env::var("OMNI_DEBUG").is_ok() {
@@ -911,28 +1322,19 @@ pub fn simulate_dir_diff_general(
         let dbl = edges::diffraction_paths_double(&occ, &ed, src, rcv, min_excess, dpair, &[], &comp);
         let mut nd = 0usize;
         for (i, j, q1, q2, total_len) in dbl {
-            let g1 = rart_core::render::diffraction::WedgeGeom {
-                n: ed[i].wedge_n, s: norm(sub(q1, src)), r: norm(sub(q2, q1)),
-                phi_s: 0.0, phi_r: 0.0, sin2_beta0: 1.0, reflection_sign: 1.0,
-            };
-            let g2 = rart_core::render::diffraction::WedgeGeom {
-                n: ed[j].wedge_n, s: norm(sub(q1, q2)), r: norm(sub(rcv, q2)),
-                phi_s: 0.0, phi_r: 0.0, sin2_beta0: 1.0, reflection_sign: 1.0,
-            };
-            let _ = (&g1, &g2);
             let g_emit = dir.gain(unit(sub(q1, src)), aim);
             let mut amp = [0.0f64; N_BANDS];
             let mut ph = [0.0f64; N_BANDS];
             for b in 0..N_BANDS {
                 let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
-                // 幅度 = (|D1|·|D2|) / 总路径（几何扩散），相位 = arg(D1)+arg(D2)
+                // 两个复系数相乘，再施加几何扩散。
                 // s₁ = |src−q1|, s₂ = |q1−q2|, s₃ = |q2−rcv|
                 let s1 = norm(sub(q1, src));
                 let s2 = norm(sub(q2, q1));
                 let s3 = norm(sub(rcv, q2));
                 // spread 与 L₂ 的等效源距（棱 2 看到棱 1 的球面波）
                 let spread = 1.0 / (s1 * s2 * s3 * (s1 + s2 + s3)).sqrt();
-                let d1 = double_edge_d(mesh, &ed[i], src, q1, q2, k, s2);
+                let d1 = double_edge_d(mesh, &ed[i], src, q1, q2, k, s1);
                 let d2 = double_edge_d(mesh, &ed[j], q1, q2, rcv, k, s1 + s2);
                 if dbg_omni5 {
                     let (ps1, pr1) = edges::double_angles(mesh, &ed[i], src, q2);
@@ -940,10 +1342,8 @@ pub fn simulate_dir_diff_general(
                     eprintln!("[DD] L={total_len:.4} n1={:.2} n2={:.2} φs1={:.3} φr1={:.3} φs2={:.3} φr2={:.3} |D1|=({:+.3e},{:+.3e}) |D2|=({:+.3e},{:+.3e}) spread={:.3e}",
                               ed[i].wedge_n, ed[j].wedge_n, ps1, pr1, ps2, pr2, d1.0, d1.1, d2.0, d2.1, spread);
                 }
-                let re = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.cos() - d1.1.sin() * d2.1.sin()));
-                let im = spread * (d1.0 * d2.0 * (d1.1.cos() * d2.1.sin() + d1.1.sin() * d2.1.cos()));
-                let _ = total_len;
-                amp[b] = (re * re + im * im).sqrt() * g_emit[b];
+                let (re, im) = cascade(d1, d2);
+                amp[b] = spread * re.hypot(im) * g_emit[b];
                 ph[b] = im.atan2(re);
             }
             arrivals.push(Arrival { d: total_len / 343.0, amp, ph, coherent: true });
@@ -1296,5 +1696,112 @@ mod chain_occlusion_tests {
         let ok = chain_feasible(&gs, &m, &occ, &[top], src, q, 1e-3);
         println!("只剩顶面：chain_feasible = {ok}（应 true）");
         assert!(ok, "无遮挡时必须判可行（R5b：防过修）");
+    }
+}
+
+#[cfg(test)]
+mod arrival_tests {
+    use super::*;
+
+    #[test]
+    fn imaginary_coefficients_multiply_as_complex_numbers() {
+        assert_eq!(cascade((0., 2.), (0., 3.)), (-6., 0.));
+        assert_eq!(cascade((1., 2.), (3., -4.)), (11., 2.));
+    }
+
+    #[test]
+    fn btm_phase_is_independent_of_delay_reference() {
+        let mut bands = vec![vec![0.; 128]; N_BANDS];
+        let taps = [0.001, 0.0014].map(|d| Arrival {
+            d, amp: [1.; N_BANDS], coherent: true,
+            ph: CENTERS.map(|f| residual_phase(-0.7, f, d)),
+        });
+        synth_coherent(&taps, &mut bands, 44100., 128, 0.001);
+        for b in bands { assert!((b.iter().sum::<f64>() - 2.).abs() < 1e-10); }
+    }
+
+    #[test]
+    fn fractional_scatter_conserves_power() {
+        let mut bands = vec![vec![0.; 8]; N_BANDS];
+        let tap = Arrival { d: 0.0025, amp: [2.; N_BANDS], coherent: false, ph: [0.; N_BANDS] };
+        synth_coherent(&[tap], &mut bands, 1000., 8, 0.001);
+        assert!((bands[0].iter().map(|x| x*x).sum::<f64>() - 4.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn incoherent_overlap_adds_power_without_a_cross_term() {
+        let mut bands = vec![vec![0.; 8]; N_BANDS];
+        let taps = [true, false].map(|coherent| Arrival {
+            d: 0.002, amp: [2.; N_BANDS], coherent, ph: [0.; N_BANDS]
+        });
+        synth_coherent(&taps, &mut bands, 1000., 8, 0.001);
+        assert!((bands[0][2].powi(2) - 8.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn floor_image_emits_downwards() {
+        let floor = early::PlaneGroup { normal: [0.,0.,1.], offset: 0., tris: vec![], area: 1., material: String::new() };
+        assert_eq!(launch_direction([3.,0.,4.], &[0], &[floor]), [0.6,0.,-0.8]);
+    }
+
+    #[test]
+    fn bandpass_fft_fractional_delay_preserves_exact_band_power() {
+        let fs = 44100.0;
+        let n = (0.05 * fs) as usize;
+        // Exact half-sample fractional delay (worst case for 2-pt linear splat: -3 dB loss)
+        let d = (882.5) / fs;
+        let tap = Arrival { d, amp: [1.0; N_BANDS], ph: [0.0; N_BANDS], coherent: true };
+        let mut bands = vec![vec![0.0; n]; N_BANDS];
+        synth_bandpass_fft(&[tap], &mut bands, fs, n);
+        // Check DTFT magnitude at every octave center equals 1.0 within 0.05 dB
+        for (b, &fc) in CENTERS.iter().enumerate() {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &x) in bands[b].iter().enumerate() {
+                let ang = -std::f64::consts::TAU * fc * (i as f64 / fs);
+                re += x * ang.cos();
+                im += x * ang.sin();
+            }
+            let mag_db = 20.0 * re.hypot(im).log10();
+            assert!(mag_db.abs() < 0.05, "band {fc} Hz fractional-delay gain = {mag_db:+.4} dB (want 0 dB)");
+        }
+    }
+
+    #[test]
+    fn bandpass_fft_125hz_coherent_interference_across_4ms() {
+        let fs = 44100.0;
+        let n = (0.06 * fs) as usize;
+        // Two arrivals 4.0 ms apart (= lambda/2 at 125 Hz) with opposite residual phase -> constructive at 125 Hz!
+        let t1 = Arrival { d: 0.020, amp: [1.0; N_BANDS], ph: [0.0; N_BANDS], coherent: true };
+        let t2 = Arrival { d: 0.024, amp: [1.0; N_BANDS], ph: [std::f64::consts::PI; N_BANDS], coherent: true };
+        let mut b_fft = vec![vec![0.0; n]; N_BANDS];
+        synth_bandpass_fft(&[t1, t2], &mut b_fft, fs, n);
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, &x) in b_fft[0].iter().enumerate() {
+            let ang = -std::f64::consts::TAU * 125.0 * (i as f64 / fs);
+            re += x * ang.cos();
+            im += x * ang.sin();
+        }
+        let mag_125 = re.hypot(im);
+        assert!((mag_125 - 2.0).abs() < 0.05, "125 Hz coherent sum across 4 ms should be ~2.0, got {mag_125:.4}");
+    }
+
+    #[test]
+    fn band_adaptive_window_merges_125hz_and_separates_4khz() {
+        let fs = 44100.0;
+        let n = (0.05 * fs) as usize;
+        let t1 = Arrival { d: 0.020, amp: [1.0; N_BANDS], ph: [0.0; N_BANDS], coherent: true };
+        let t2 = Arrival { d: 0.024, amp: [1.0; N_BANDS], ph: [std::f64::consts::PI; N_BANDS], coherent: true };
+        let wins = std::array::from_fn(|b| (std::f64::consts::SQRT_2 * 1e-3 * 1000.0 / CENTERS[b]).clamp(0.35e-3, 12e-3));
+        let mut bands = vec![vec![0.0; n]; N_BANDS];
+        synth_coherent_band_windows(&[t1, t2], &mut bands, fs, n, wins, 9);
+        // At 125 Hz (win=11.3 ms), 4 ms gap merges into 1 coherent cluster (> sqrt(2) because constructive)
+        let nz0 = bands[0].iter().filter(|&&v| v.abs() > 1e-9).count();
+        assert!(nz0 <= 2, "125 Hz should merge into 1 splatted cluster, got {nz0} nonzero samples");
+        let amp0: f64 = bands[0].iter().sum();
+        assert!(amp0 > 1.75, "125 Hz constructive coherent sum should exceed incoherent sqrt(2), got {amp0:.3}");
+        // At 4000 Hz (win=0.35 ms), 4 ms gap remains 2 distinct clusters!
+        let nz5 = bands[5].iter().filter(|&&v| v.abs() > 1e-9).count();
+        assert!(nz5 >= 2 && bands[5][(0.020 * fs) as usize].abs() > 0.5 && bands[5][(0.024 * fs) as usize].abs() > 0.5,
+            "4 kHz should preserve 2 separated arrivals");
     }
 }

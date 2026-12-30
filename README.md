@@ -69,6 +69,72 @@ let report = BakeReport::from_bundle(&bundle);
 println!("{}", serde_json::to_string_pretty(&report)?);
 ```
 
+## Configurable Acoustic Solver Parameters (CLI / Batch JSON / Future Baker GUI)
+
+All physics extensions added during the BRAS RS1–RS6 verification rounds are **strictly opt-in and backward-compatible** (all defaults preserve legacy behavior). The table below serves as the canonical specification for CLI flags, `sim-rs-batch` JSON fields, environment knobs, and the upcoming **RART Baker GUI** parameter panel.
+
+### 1. Atmosphere, Geometry & Batch Execution
+
+| Parameter (CLI / Batch JSON) | Type & Range | Default | Physical Meaning & GUI Control Recommendation | Cost Impact |
+|---|---|---|---|---|
+| `--sound-speed <m/s>` / `"sound_speed"` | `f64` (`300.0..380.0`) | `343.0` | Speed of sound $c$ for mirror, Fresnel, and KA propagation (compute from ISO 9613-1 $331.3\sqrt{1+T/273.15}$; e.g., `341.63` at 17.3 °C). **GUI**: Numeric spinbox auto-linked to Temperature/RH, with manual override checkbox. | Zero |
+| `--air-iso <T,RH[,atm]>` / `"air_iso"` | `[f64; 2..3]` (`T` °C, `RH` %) | Off | ISO 9613-1 frequency-dependent atmospheric attenuation applied to octave IRs (`125..4000 Hz`). **GUI**: Shared Room Environment card (`Temperature °C`, `Relative Humidity %`, `Pressure atm`). | Zero |
+| `sim-rs-batch <jobs.json>` | Subcommand | — | Loads Windows DLLs, OBJ mesh, materials, angle tables, directivity, and air attenuation **once** and executes all `(src, rcv, aim, out)` jobs in one process (bit-exact with single-shot `sim-rs`). Eliminates ~332 ms/launch DLL overhead (**6–14× end-to-end speedup**). **GUI**: Default backend mode for multi-position baking/sweeps. | **−85% to −93% wall time** |
+| `"write_meta"` (batch JSON) | `bool` | `true` | Emit provenance `.meta.json` sidecar per output WAV recording all active flags and `OMNI_*` env vars. **GUI**: Toggle under Export/Provenance settings. | Negligible |
+
+### 2. Source Directivity & Complex Phase (`rart-core::Directivity`)
+
+| Parameter / JSON Field | Type & Schema | Default | Physical Meaning & GUI Control Recommendation | Cost Impact |
+|---|---|---|---|---|
+| `--directivity <path>` / `"directivity"` | Path (`.json`, Klippel H/V dir, CTA-2034 CSV) | `omni` | 3D loudspeaker radiation pattern (`gains_db[el][az][6]`). **GUI**: Speaker library dropdown + custom file picker + 3D polar preview. | Zero–2 ms load |
+| `phases_rad` *(optional JSON field)* | `[el][az][6]` (`f64`, rad) | `None` (`0.0`) | **6-band relative phase** under $e^{-j\omega t}$ convention (on-axis = `0`, negative = causal delay). Interpolated via wrap-free unit-phasor bilinear interpolation. Captures front/rear quadrature and 2-way vertical UP/DOWN crossover phase asymmetry (cuts BRAS RS6 MAE `1.48 → 1.14 dB` at +0 ms sim cost, RS3 `2.21 → 1.75 dB`). **GUI**: Auto-detected badge (`Scalar` / `Complex 6-band`) when loading speaker files; optional checkbox *"Use measured phase"* (recommended ON when present). | Load +1–2 ms; Sim **+0 ms** (diffraction) / **+2–10 ms** (KA) |
+| `sub_freqs_hz`, `sub_gains_db`, `sub_phases_rad` *(optional JSON fields)* | `freqs[K]` + `[el][az][K]` (`K=19` 1/3-oct) | `None` | **1/3-octave complex subband directivity** (`80..5000 Hz`), interpolated in log-frequency (log-amplitude + shortest-arc phase) inside broadband KA subbands. Pushes BRAS RS3 multi-order KA to **`1.59 dB` (90% ≤3 dB)**. **GUI**: High-precision dropdown *"Directivity Resolution: Octave (Fast) / 1/3-Octave (Studio)"*; avoid on dense 10k-point 1st-order uniform KA (e.g. RS4). | Load +10 ms; RS3 +7 ms; dense uniform 1st-order KA +250 ms |
+
+### 3. Finite-Plate Single & Multi-Order Kirchhoff Integral (`plate_ka.rs`)
+
+| Parameter (CLI / JSON / Env) | Type & Range | Default | Physical Meaning & GUI Control Recommendation | Cost Impact |
+|---|---|---|---|---|
+| `--plate-ka <margin_m>` / `"plate_ka"` | `Option<f64>` (`0.0..5.0` m) | Off | Replaces 1st-order specular reflection on finite plates (`area ≤ 900 m²`) when the specular point falls within `margin_m` outside the plate edge (fixes grazing/boundary overshoot on RS2). **GUI**: Toggle *"Finite-Plate Kirchhoff"* + margin slider (`0.5–1.5 m`). | 2–21 ms/pos |
+| `--ka-inside` / `"ka_inside"` | `bool` | `false` | Extends `--plate-ka` to 1st-order specular points **inside** finite plates (essential for small/array panels like RS4 where plate size < Fresnel zone). **GUI**: Checkbox *"Include interior specular points"*. | Same as `--plate-ka` |
+| `--plate-ka-multi` / `"plate_ka_multi"` | `bool` | `false` | **General 3D multi-order cascaded Kirchhoff integral** (`order 1..=N`) with symmetric obliquity $\sqrt{\cos\theta_{\text{in}}\cos\theta_{\text{out}}}$ (exact reciprocity `<10⁻¹⁰ dB` on arbitrary tilted 3D plates), shared `A↔B` matrix cache, Fresnel-slope adaptive Gauss-Legendre quadrature, and automatic per-band aliasing-safe GO handoff on huge walls. Solves multi-bounce finite-plate flutter/Poisson-spot resonances (RS3 `4.29 → 1.59–1.98 dB`). **GUI**: Checkbox *"Multi-Order Finite-Plate KA (Offline)"* under Advanced Reflections. | **10–43 ms/pos** (4th-order RS3) |
+| `OMNI_KA_SEPARABLE` | `"0"` \| `"1"` | `"0"` | Enables **1D×1D separable Fresnel fast path** for aligned parallel solid rectangular chains (`fill ≥ 0.98`, `d ≥ 2·hw`, near-normal); tilted/oblique/multi-island plates automatically fall back to general 3D GL. **GUI**: Checkbox *"Fast Separable Path for Parallel Rectangles"* (recommended ON). | **3.6× faster** (`33 → 10.5 ms/pos` on RS3) |
+| `OMNI_KA_SUBBANDS` | `usize` (`1..31`) | `5` | Number of log-spaced subband frequencies integrated per octave in multi-order KA (`5` is converged within `0.01 dB` of `9`). **GUI**: Advanced numeric / dropdown (`1 / 5 / 9`, default `5`). | Linear in `NS` |
+| `OMNI_KA_NCAP` | `usize` (`6..48`) | `24` | Max 1D Gauss-Legendre order per axis per plate. Bands requiring `n_req > n_cap` (>15 Fresnel cycles) automatically hand off to exact phase-coherent geometric mirror (prevents Nyquist aliasing and bounds CPU). **GUI**: Quality preset (`Fast=20`, `Balanced=24`, `Reference=28`). | $O(N^4)$ worst-case (`cap=20` ~13 ms, `cap=24` ~33 ms) |
+| `OMNI_KA_CHAIN_SUM` | `"coherent"` \| `"incoherent"` | `"coherent"` | How degenerate chains arriving within `OMNI_KA_CLUSTER_MS` are combined. Use `"coherent"` when complex directivity (`phases_rad`) is supplied; `"incoherent"` approximates quadrature rear phase for scalar-only directivity. **GUI**: Dropdown under Multi-KA Advanced. | Zero |
+| `OMNI_KA_CLUSTER_MS` | `f64` (`0.05..10.0` ms) | `0.5` | Arrival-time grouping window for degenerate multi-KA chains. **GUI**: Hidden/Expert numeric field. | Zero |
+
+### 4. Edge & Double Diffraction + Low-Frequency Coherent Synthesis (`omni.rs`)
+
+| Parameter (CLI / JSON / Env) | Type & Range | Default | Physical Meaning & GUI Control Recommendation | Cost Impact |
+|---|---|---|---|---|
+| `--diffraction <min_excess_m>` / `"diffraction"` | `Option<f64>` (`0.0..1.0` m) | Off | Enables unified visibility 1st-order UTD edge diffraction + image chains. Open thin-baffle boundary edges (`e.boundary == true`) automatically diffract into the back half-space when source and receiver lie on opposite sides **without** needing `--diff-lit` (fixes RS2 shadow `0/40 → 30/40` and RS5 without contaminating lit-side boundaries). **GUI**: Toggle *"Edge Diffraction (UTD)"*. | 1–10 ms/pos |
+| `--diff-lit` / `"diff_lit"` | `bool` | `false` | Forces edge diffraction on same-side lit surfaces (needed for thick solid boxes like RS6 where edges are closed wedges, NOT needed for thin baffles like RS2/RS5). **GUI**: Checkbox *"Lit-Side Edge Diffraction (Thick Obstacles)"*. | +1–5 ms/pos |
+| `OMNI_DOUBLE` | `f64` (`0.0..5.0` m) | `0.0` (Off) | Max inter-edge distance for 2nd-order (double) edge diffraction over thick bodies (e.g. `1.0` for BRAS RS6 1 m thick box). **GUI**: Toggle *"Double Edge Diffraction"* + max edge span slider (`m`). | +30 ms/pos (`btm-images`) |
+| `OMNI_DOUBLE_MODE` | `""` \| `"btm"` \| `"btm-images"` | `""` (UTD) | Double-diffraction kernel: `"btm-images"` runs fast symmetric 2D BTM integration + up to 1 floor/wall reflection per end (~55× faster than iter1, RS6 **`1.14 dB / 96.3%`** with `complex6`). **GUI**: Dropdown (`Analytical UTD` / `BTM` / `BTM + Ground Images`). | ~33 ms/pos (`btm-images`) |
+| `OMNI_SUBBANDS` | `usize` (`1..31`) | `1` (`9` when `band` win) | Octave-band subfrequency averaging for coherent cluster synthesis (reduces narrowband comb bias on RS6/RS5; `5` or `9` recommended). **GUI**: Linked to Quality Preset (`1 / 5 / 9`). | Linear in `NS` (~+5 ms) |
+| `OMNI_WIN_MODE` | `""` (`fixed`) \| `"band"` | `""` (`fixed`) | Coherent arrival clustering window mode: `"band"` scales window inversely with frequency ($\Delta t_b = \min(\Delta t_{\max}, \Delta t_{1\text{k}} \cdot 1000 / f_b)$) so low frequencies (`125–250 Hz`) interfere coherently across `3.5 ms` while high frequencies (`4 kHz`) stay separated (`0.35 ms`). **GUI**: Dropdown *"Coherent Window: Fixed / Band-Adaptive (Recommended)"*. | +2–10 ms/pos |
+| `OMNI_WIN_MS` / `OMNI_WIN_MAX_MS` | `f64` (`0.1..10.0` ms) | `1.0` / `3.5` | Base coherent window (fixed mode or 1 kHz anchor) and low-frequency cap in `band` mode (`3.5 ms` default; `5.0 ms` max). **GUI**: Expert sliders under Coherent Synthesis. | Zero |
+| `OMNI_SYNTH_MODE` | `""` (`pulse`) \| `"bandpass"` | `""` (`pulse`) | Experimental radix-2 zero-phase raised-cosine FFT bandpass synthesizer (exact phase interference across full window; use only with wide evaluation gates due to zero-phase pre-ringing). **GUI**: Lab/Experimental toggle (default Off). | +2–5 ms/pos |
+
+### 5. Recommended Baker GUI Presets
+
+| GUI Preset | Underlying Flags / Env | Target Use Case | Typical Runtime / Pos |
+|---|---|---|---|
+| **Fast Preview** | `sim-rs-batch`, `--order 2`, `scalar6` | Interactive layout check | `1–3 ms` |
+| **Standard Architectural (Recommended)** | `sim-rs-batch`, `--air-iso`, `complex6` (if available), `--diffraction 0.001`, `OMNI_WIN_MODE=band` | General rooms, barriers/screens (RS1, RS2, RS5) | `10–45 ms` |
+| **Thick Obstacle / Studio** | Standard + `OMNI_DOUBLE=1.0`, `OMNI_DOUBLE_MODE=btm-images`, `--diff-lit` | Thick boxes/balconies/barriers (RS6: `1.14 dB`) | `~34 ms` |
+| **Finite-Plate / Canopy Array** | `sim-rs-batch`, `--air-iso`, `complex6`/`complex19`, `--plate-ka-multi`, `OMNI_KA_SEPARABLE=1` (+ `--plate-ka 0.5` for grazing arrays) | Suspended reflectors, parallel plates (RS3: `1.59–1.72 dB`, RS4: `1.42 dB`) | `11–43 ms` |
+
+### 6. Generality & Default-Safety Classification (For GUI Defaults)
+
+Not all advanced parameters should be enabled globally by default on arbitrary unseen meshes. Use this 3-tier policy when designing Baker GUI defaults:
+
+| Tier | Parameters / Features | Default Policy | Rationale & Known Boundaries |
+|---|---|---|---|
+| **Tier 1 — Universally Safe** | Seam-bridge occlusion (`early.rs`/`omni.rs`), open-baffle back-half-space diffraction (`edges.rs`), staggered parallel edge & symmetric BTM kernel fixes, `sim-rs-batch`, and **`complex6` (`phases_rad`)** | **Always ON by default** (already active in core/baker; auto-enable `phases_rad` whenever speaker file provides it) | Pure physical correctness or lossless speedup. Zero ART/MoD-ART/EDC regression across 5 real rooms (`SR/SRA/CR2–CR4` 60/60 artifacts SHA-256 bit-exact, `max|ΔT20| = 0.000000 s`); `complex6` adds only `+0.2–0.8 ms/pos` even on 5,136-tri halls (`CR4`), while improving RS6 `1.48→1.14 dB`, RS5 `1.38→1.35 dB`, RS3 `2.21→1.75 dB`. |
+| **Tier 2 — General Physics with Cost / Geometry Bounds** | `OMNI_WIN_MODE=band` (+ `OMNI_SUBBANDS=5\|9`), UTD `diff_refl=0` vs `1`, `--plate-ka-multi` (+ `OMNI_KA_SEPARABLE=1`, `OMNI_KA_NCAP=20\|24`), `complex19` (`sub_bands`) | **Preset / Economical Opt-In with Geometry Guardrails** | Post-optimization 5-room benchmark (`SR` 36 tris → `CR4` 5,136 tris) establishes exact GUI guardrails: ① **UTD `diff_refl=0`** is cheap everywhere (`3.4–87.6 ms/pos`, safe for standard architectural preset), whereas **`diff_refl=1`** is fast up to `N_groups ≤ 32` (`SR 4.2 ms`, `SRA 11.4 ms`, `CR2 16.2 ms/pos`, `RS5 2.94 ms/pos`) but still explodes combinatorially on halls with hundreds of plane groups (`CR3` 363 groups = `58.8 s/pos`, `CR4` 1,492 groups > `90 s`) → default `diff_refl=0` and gate `diff_refl≥1` on `N_groups ≤ 32`; ② **`--plate-ka-multi`** (with `m=1` large-wall per-band GO handoff & analytical `ka_margin_m` delay) now runs cleanly on **all 5 enclosed real rooms** in **`6.6–245 ms/pos`** (`CR2 6.6/14.3 ms`, `CR3 53.5/62.3 ms`, `CR4 148.9/170.3 ms`, zero timeouts, `17–1,413×` speedup) while keeping `0.000 dB` exact parity on `RS2`/`RS3`/`RS4` (`10–44 ms/pos`); ③ `complex19` adds `+250 ms/pos` on uniform 1st-order KA (prefer `complex6`); ④ `OMNI_WIN_MODE=band` narrows 4 kHz window to `0.35 ms`. |
+| **Tier 3 — Scene-Specific (Must Stay Opt-In)** | `--diff-lit`, `OMNI_DOUBLE` / `btm-images`, `OMNI_SYNTH_MODE=bandpass` | **Strict Opt-In Only** (never enable globally by default) | ① `--diff-lit` double-counts GO+UTD on lit thin plates (degrades RS2 boundary `2.74 → 8.58 dB`); needed **only** for closed thick obstacles like RS6; ② `OMNI_DOUBLE` (`btm-images`, `diff_refl=0`) stays fast on simple boxes (`3.7–5.6 ms/pos` on `SR`/`SRA`/`CR2`) but rises to **`1.15 s/pos`** on dense halls (`CR3`/`CR4`, 10–22× over `T2_utd_r0`) and retains a `0.506 dB` orthogonal-edge step; ③ `OMNI_SYNTH_MODE=bandpass` has zero-phase pre-ringing (`2–3 dB` 125 Hz leak under tight gates). |
+
 ## Ecosystem
 
 - **[rart-core](https://github.com/tk166/rart-core)** — shared acoustics & DSP core library

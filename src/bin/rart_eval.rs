@@ -62,6 +62,7 @@ fn main() {
         Some("echo") => cmd_echo(&args),
         Some("compare") => cmd_compare(&args),
         Some("sim-rs") => cmd_sim_rs(&args),
+        Some("sim-rs-batch") => cmd_sim_rs_batch(&args),
         Some("sim-rt") => cmd_sim_rt(&args),
         Some(cmd) if EVAL_LEGACY_CMDS.contains(&cmd) => rart_baker::legacy::run_eval(args),
         Some(cmd) if BAKER_CMDS.contains(&cmd) => {
@@ -260,7 +261,7 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     };
     let (Some(mesh), Some(mats), Some(src), Some(rcv), Some(out)) =
         (args.get(1), get("--materials"), get("--src"), get("--rcv"), get("-o")) else {
-        eprintln!("用法: rart-eval sim-rs <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z -o out.wav");
+        eprintln!("用法: rart-eval sim-rs <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z -o out.wav [--sound-speed m/s]");
         return 2;
     };
     let (Some(src), Some(rcv)) = (p3(src), p3(rcv)) else { eprintln!("❌ 坐标格式应是 x,y,z"); return 2 };
@@ -306,6 +307,20 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let diff_lit = args.iter().any(|a| a == "--diff-lit");
     let diff_img: Option<u8> = get("--diff-image").and_then(|v| v.parse().ok());
     let patch_self: Option<f64> = get("--diff-patch-self").and_then(|v| v.parse().ok());
+    let c = if args.iter().any(|a| a == "--sound-speed") {
+        let Some(speed) = get("--sound-speed").and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0) else {
+            eprintln!("--sound-speed requires a finite positive speed in m/s");
+            return 2;
+        };
+        if patch_self.is_some() || diff_img.is_some() || min_excess.is_some()
+            || !tl_tab.is_empty() || args.iter().any(|a| a == "--room-tail") {
+            eprintln!("--sound-speed supports mirror, Fresnel and plate KA paths only");
+            return 2;
+        }
+        speed
+    } else { 343.0 };
+    if dir.is_omni() { eprintln!("sim-rs: omnidirectional source"); }
     if let Some(mx) = patch_self {
         let ir = rart_baker::omni::simulate_dir_diff_patch_self(
             &m, &ab, src, rcv, fs, dur, &dir, aim, mx);
@@ -325,9 +340,10 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     }
     let plate_ka: Option<f64> = get("--plate-ka").and_then(|v| v.parse().ok());
     let ka_inside = args.iter().any(|a| a == "--ka-inside");
+    let plate_ka_multi = args.iter().any(|a| a == "--plate-ka-multi");
     if ka_inside {
         eprintln!("⚠️ --ka-inside：该路径**未验证**（判据未过，见 EVAL08 §1.4）。\
-                   结果不得用于对外结论；输出里不会记录本开关。");
+                   结果不得用于对外结论；已在 sidecar 记录本开关。");
     }
     let diff_refl: u8 = get("--diff-refl").and_then(|v| v.parse().ok()).unwrap_or(1);
     let unified_k: Option<(u8, f64, bool)> = if let Some(k) = diff_img {
@@ -337,29 +353,26 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     };
     let mut ir = if let Some((k, mx, lit)) = unified_k {
         rart_baker::omni::simulate_dir_diff_general(&m, &ab, src, rcv, fs, dur, &dir, aim, k, mx, lit)
+    } else if plate_ka_multi {
+        let (out, st) = rart_baker::plate_ka::simulate_dir_order_multi_ka(
+            &m, &ab, src, rcv, fs, dur, &dir, aim, order, 0, c, plate_ka);
+        println!("多阶 Kirchhoff 级联：{} 条有限板链（{} 到达组，缓存 {} 对板矩阵，纯 KA {:.2} ms），几何回退 {} 条",
+                 st.n_ka_chains, st.n_clusters, st.n_pairs_cached, st.ka_ms, st.n_geom_taps);
+        out
     } else {
         let mut skip: Vec<usize> = Vec::new();
         if let Some(margin) = plate_ka {
             let groups = rart_core::geom::early::plane_groups(&m, 0.5, 1e-3);
             let occ = rart_core::geom::bvh::Occluder::new(&m);
+            let policies = rart_core::geom::early::plane_group_side_policies(&occ, &m, &groups, src);
             for (gi, g) in groups.iter().enumerate() {
                 if g.area > 900.0 { continue }
                 let Some(sph) = rart_baker::plate_ka::specular_point(g, src, rcv) else { continue };
                 let inside = rart_core::geom::early::point_in_group_tri(&m, g, sph, 1e-3).is_some();
                 if inside && !ka_inside { continue }
                 if !inside && rart_baker::omni::distance_to_group(&m, g, sph) > margin { continue }
-                let cen = {
-                    let mut acc = [0.0f64; 3]; let mut cnt = 0.0;
-                    for &ti in &g.tris {
-                        for p in m.tri(ti as usize) { for k in 0..3 { acc[k] += p[k] } }
-                        cnt += 3.0;
-                    }
-                    if cnt > 0.0 { [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt] } else { [0.0; 3] }
-                };
-                let to_src = sub3(src, cen);
-                if g.normal[0] * to_src[0] + g.normal[1] * to_src[1] + g.normal[2] * to_src[2] <= 0.0 {
-                    continue;
-                }
+                let ds = (0..3).map(|k| g.normal[k] * src[k]).sum::<f64>() - g.offset;
+                if policies[gi].rejects_signed_dist(ds) { continue }
                 let u = unit3(sub3(sph, src));
                 let d_s = norm3(sub3(sph, src));
                 let v = unit3(sub3(rcv, sph));
@@ -370,17 +383,19 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
                 skip.push(gi);
             }
         }
-        let mut out = rart_baker::omni::simulate_dir_order_skip(
+        let mut out = rart_baker::omni::simulate_dir_order_at_speed(
             &m, &ab, src, rcv, fs, dur, &dir, aim, order, 0,
-            plate_ka.is_none(), &skip);
+            skip.is_empty(), &skip, c);
         if !skip.is_empty() {
             let groups = rart_core::geom::early::plane_groups(&m, 0.5, 1e-3);
             for &gi in &skip {
-                if let Some(bands) = rart_baker::plate_ka::plate_ka_bands(
-                    &m, &groups[gi], src, rcv, &ab, 343.0, fs, dur) {
+                if let Some(bands) = rart_baker::plate_ka::plate_ka_bands_dir(
+                    &m, &groups[gi], src, rcv, &ab, c, fs, dur, &dir, aim) {
                     for (b, ch) in bands.iter().enumerate() {
                         for (i, v) in ch.iter().enumerate() { out.bands[b][i] += v }
                     }
+                } else {
+                    eprintln!("KA group {gi}: no samples in requested time window");
                 }
             }
             println!("Kirchhoff 面积分：{} 个有限平面组", skip.len());
@@ -399,7 +414,7 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
             let at = t.get(2).copied().unwrap_or(1.0);
             let v = rart_baker::rt::air_m_iso(&[125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
                                               t[0], t[1], at);
-            rart_baker::omni::apply_air(&mut ir, &[v[0], v[1], v[2], v[3], v[4], v[5]]);
+            rart_baker::omni::apply_air_at_speed(&mut ir, &[v[0], v[1], v[2], v[3], v[4], v[5]], c);
             println!("空气吸收（ISO 9613-1，T={}°C rh={}% at={}）：{}", t[0], t[1], at,
                      v.iter().map(|x| format!("{x:.5}")).collect::<Vec<_>>().join(" "));
         }
@@ -432,6 +447,15 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let out_a = rart_core::audio::wav::encode_wav_f32(&chans, fs);
     let meta = run_meta().write_sidecar(Path::new(out), &[
         ("command", "sim-rs".into()),
+        ("sound_speed_m_s", format!("{c}")),
+        ("source_directivity", get("--directivity").unwrap_or("omni").into()),
+        ("ka_inside", ka_inside.to_string()),
+        ("omni_double", std::env::var("OMNI_DOUBLE").unwrap_or_default()),
+        ("omni_double_mode", std::env::var("OMNI_DOUBLE_MODE").unwrap_or_default()),
+        ("omni_subbands", std::env::var("OMNI_SUBBANDS").unwrap_or_default()),
+        ("omni_win_mode", std::env::var("OMNI_WIN_MODE").unwrap_or_default()),
+        ("omni_synth_mode", std::env::var("OMNI_SYNTH_MODE").unwrap_or_default()),
+        ("plate_ka_margin_m", get("--plate-ka").unwrap_or("off").into()),
         ("fs", format!("{fs}")),
         ("duration_s", format!("{dur}")),
         ("n_diffr_taps", format!("{}", ir.n_diffr)),
@@ -441,6 +465,196 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     ]);
     if let Some(m) = meta { println!("已写 provenance {m}") }
     match std::fs::write(out, out_a) { Ok(()) => { println!("已写入 {out}（6 声道 = 6 个倍频程）"); 0 }, Err(e) => { eprintln!("❌ {e}"); 1 } }
+}
+
+/// `rart-eval sim-rs-batch <jobs.json>`: load DLLs, mesh, materials, and directivity ONCE,
+/// then execute all `(src, rcv, aim, out)` jobs in one process (eliminates per-launch ~332 ms DLL overhead).
+fn cmd_sim_rs_batch(args: &[String]) -> i32 {
+    let Some(manifest_path) = args.get(1) else {
+        eprintln!("用法: rart-eval sim-rs-batch <jobs.json>");
+        return 2;
+    };
+    let t_wall0 = std::time::Instant::now();
+    let txt = match std::fs::read_to_string(manifest_path) {
+        Ok(t) => t,
+        Err(e) => { eprintln!("❌ 读批处理清单 {manifest_path}: {e}"); return 1 }
+    };
+    let cfg: serde_json::Value = match serde_json::from_str(&txt) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("❌ 解析批处理 JSON: {e}"); return 1 }
+    };
+    let (Some(mesh_p), Some(mats_p)) = (cfg["mesh"].as_str(), cfg["materials"].as_str()) else {
+        eprintln!("❌ 批处理 JSON 必须提供 mesh 与 materials");
+        return 2;
+    };
+    let fs = cfg["fs"].as_f64().unwrap_or(44100.0);
+    let dur = cfg["duration"].as_f64().unwrap_or(0.05);
+    let order = cfg["order"].as_u64().unwrap_or(1) as u8;
+    let min_excess = cfg["diffraction"].as_f64();
+    let diff_lit = cfg["diff_lit"].as_bool().unwrap_or(false);
+    let diff_refl = cfg["diff_refl"].as_u64().unwrap_or(1) as u8;
+    let plate_ka = cfg["plate_ka"].as_f64();
+    let ka_inside = cfg["ka_inside"].as_bool().unwrap_or(false);
+    let plate_ka_multi = cfg["plate_ka_multi"].as_bool().unwrap_or(false);
+    let c = cfg["sound_speed"].as_f64().unwrap_or(343.0);
+    let air_iso: Option<(f64, f64, f64)> = cfg["air_iso"].as_array().and_then(|a| {
+        if a.len() >= 2 {
+            Some((a[0].as_f64()?, a[1].as_f64()?, a.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0)))
+        } else { None }
+    });
+    let write_meta = cfg["write_meta"].as_bool().unwrap_or(true);
+
+    let m = match rart_core::geom::obj::load_obj(Path::new(mesh_p)) {
+        Ok(m) => m, Err(e) => { eprintln!("❌ 读 OBJ: {e}"); return 1 }
+    };
+    let mats_obj = match rart_baker::load_materials_csv_pub(Path::new(mats_p)) {
+        Ok(x) => x, Err(e) => { eprintln!("❌ 读材质: {e}"); return 1 }
+    };
+    let ab = match build_absorber(&mats_obj, cfg["materials_angle"].as_str()) {
+        Ok(a) => a, Err(e) => { eprintln!("❌ 读逐角度 α 表: {e}"); return 1 }
+    };
+    let tl_tab = build_tl_table(&mats_obj);
+    let dir = match cfg["directivity"].as_str() {
+        Some(p) if !p.is_empty() => match std::fs::read_to_string(p).map_err(|e| e.to_string())
+            .and_then(|t| rart_core::render::directivity::Directivity::from_json(&t)) {
+            Ok(d) => d,
+            Err(e) => { eprintln!("❌ 读指向性: {e}"); return 1 }
+        },
+        _ => rart_core::render::directivity::Directivity::omni(),
+    };
+    let air_m = air_iso.map(|(t, rh, at)| {
+        let v = rart_baker::rt::air_m_iso(&[125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0], t, rh, at);
+        [v[0], v[1], v[2], v[3], v[4], v[5]]
+    });
+    // Build shared mesh acceleration structures (plane_groups, BVH, and optionally edges/components)
+    // ONCE per batch instead of per `(src, rcv)` job!
+    let accel = rart_baker::omni::SceneAccel::new(&m, min_excess.is_some());
+    let load_ms = t_wall0.elapsed().as_secs_f64() * 1e3;
+
+    let Some(jobs) = cfg["jobs"].as_array() else {
+        eprintln!("❌ 批处理 JSON 缺少 jobs 数组");
+        return 2;
+    };
+    let parse_v3 = |v: &serde_json::Value| -> Option<[f64; 3]> {
+        let a = v.as_array()?;
+        if a.len() == 3 {
+            Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+        } else {
+            None
+        }
+    };
+
+    let mut job_times_ms = Vec::with_capacity(jobs.len());
+    let t_sim0 = std::time::Instant::now();
+    for (idx, job) in jobs.iter().enumerate() {
+        let tj0 = std::time::Instant::now();
+        let (Some(src), Some(rcv), Some(out)) = (
+            parse_v3(&job["src"]), parse_v3(&job["rcv"]), job["out"].as_str(),
+        ) else {
+            eprintln!("❌ job[{idx}] 缺少 src / rcv / out");
+            return 2;
+        };
+        let aim = parse_v3(&job["aim"]).unwrap_or([1.0, 0.0, 0.0]);
+        let mut ir = if let Some(mx) = min_excess {
+            rart_baker::omni::simulate_dir_diff_general_with(&m, &accel, &ab, src, rcv, fs, dur, &dir, aim, diff_refl, mx, diff_lit)
+        } else if plate_ka_multi {
+            let (out_ir, _) = rart_baker::plate_ka::simulate_dir_order_multi_ka_with(
+                &m, &accel, &ab, src, rcv, fs, dur, &dir, aim, order, 0, c, plate_ka);
+            out_ir
+        } else {
+            let mut skip: Vec<usize> = Vec::new();
+            if let Some(margin) = plate_ka {
+                let groups = &accel.groups;
+                let occ = &accel.occ;
+                let policies = rart_core::geom::early::plane_group_side_policies(occ, &m, groups, src);
+                for (gi, g) in groups.iter().enumerate() {
+                    if g.area > 900.0 { continue }
+                    let Some(sph) = rart_baker::plate_ka::specular_point(g, src, rcv) else { continue };
+                    let inside = rart_core::geom::early::point_in_group_tri(&m, g, sph, 1e-3).is_some();
+                    if inside && !ka_inside { continue }
+                    if !inside && rart_baker::omni::distance_to_group(&m, g, sph) > margin { continue }
+                    let ds = (0..3).map(|k| g.normal[k] * src[k]).sum::<f64>() - g.offset;
+                    if policies[gi].rejects_signed_dist(ds) { continue }
+                    let d_s = norm3(sub3(sph, src));
+                    let d_r = norm3(sub3(rcv, sph));
+                    if d_s < 1e-9 || d_r < 1e-9 { continue }
+                    if occ.blocked_ray(src, unit3(sub3(sph, src)), 1e-9, d_s - 1e-3, None)
+                        || occ.blocked_ray(sph, unit3(sub3(rcv, sph)), 1e-9, d_r - 1e-3, None) { continue }
+                    skip.push(gi);
+                }
+            }
+            let mut out_ir = rart_baker::omni::simulate_dir_order_at_speed_with(
+                &m, &accel, &ab, src, rcv, fs, dur, &dir, aim, order, 0, skip.is_empty(), &skip, c);
+            if !skip.is_empty() {
+                for &gi in &skip {
+                    if let Some(bands) = rart_baker::plate_ka::plate_ka_bands_dir(
+                        &m, &accel.groups[gi], src, rcv, &ab, c, fs, dur, &dir, aim) {
+                        for (b, ch) in bands.iter().enumerate() {
+                            for (i, v) in ch.iter().enumerate() { out_ir.bands[b][i] += v }
+                        }
+                    }
+                }
+            }
+            out_ir
+        };
+        if let Some(ma) = air_m {
+            rart_baker::omni::apply_air_at_speed(&mut ir, &ma, c);
+        }
+        let mut n_tx = 0usize;
+        if !tl_tab.is_empty() {
+            let (tx, n_tx_) = rart_baker::omni::simulate_transmission(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim);
+            n_tx = n_tx_;
+            if n_tx > 0 {
+                for (b, ch) in tx.bands.iter().enumerate() {
+                    for (i, v) in ch.iter().enumerate() { ir.bands[b][i] += v }
+                }
+            }
+        }
+        let chans: Vec<Vec<f32>> = ir.bands.iter().map(|b| b.iter().map(|v| *v as f32).collect()).collect();
+        let out_a = rart_core::audio::wav::encode_wav_f32(&chans, fs);
+        if let Some(parent) = Path::new(out).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(out, out_a) {
+            eprintln!("❌ 写 {out}: {e}");
+            return 1;
+        }
+        if write_meta {
+            let _ = run_meta().write_sidecar(Path::new(out), &[
+                ("command", "sim-rs-batch".into()),
+                ("sound_speed_m_s", format!("{c}")),
+                ("source_directivity", cfg["directivity"].as_str().unwrap_or("omni").into()),
+                ("ka_inside", ka_inside.to_string()),
+                ("omni_double", std::env::var("OMNI_DOUBLE").unwrap_or_default()),
+                ("omni_double_mode", std::env::var("OMNI_DOUBLE_MODE").unwrap_or_default()),
+                ("omni_subbands", std::env::var("OMNI_SUBBANDS").unwrap_or_default()),
+                ("omni_win_mode", std::env::var("OMNI_WIN_MODE").unwrap_or_default()),
+                ("omni_synth_mode", std::env::var("OMNI_SYNTH_MODE").unwrap_or_default()),
+                ("plate_ka_margin_m", plate_ka.map(|v| format!("{v}")).unwrap_or_else(|| "off".into())),
+                ("fs", format!("{fs}")),
+                ("duration_s", format!("{dur}")),
+                ("n_diffr_taps", format!("{}", ir.n_diffr)),
+                ("n_early", format!("{}", ir.n_early)),
+                ("n_transmission", format!("{n_tx}")),
+                ("direct_ms", format!("{:.4}", ir.direct_s * 1e3)),
+            ]);
+        }
+        job_times_ms.push(tj0.elapsed().as_secs_f64() * 1e3);
+    }
+    let sim_total_ms = t_sim0.elapsed().as_secs_f64() * 1e3;
+    let wall_total_ms = t_wall0.elapsed().as_secs_f64() * 1e3;
+    let mean_ms = if job_times_ms.is_empty() { 0.0 } else { sim_total_ms / job_times_ms.len() as f64 };
+    let max_ms = job_times_ms.iter().copied().fold(0.0f64, f64::max);
+    let summary = serde_json::json!({
+        "n_jobs": job_times_ms.len(),
+        "load_ms": (load_ms * 100.0).round() / 100.0,
+        "sim_total_ms": (sim_total_ms * 100.0).round() / 100.0,
+        "wall_total_ms": (wall_total_ms * 100.0).round() / 100.0,
+        "mean_ms_per_job": (mean_ms * 100.0).round() / 100.0,
+        "max_ms_per_job": (max_ms * 100.0).round() / 100.0,
+    });
+    println!("{summary}");
+    0
 }
 
 /// 实测反解的有效吸收系数 `m_b`（1/m，125…4000 Hz，仅保留 2–4 kHz）。
