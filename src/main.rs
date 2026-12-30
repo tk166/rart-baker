@@ -26,7 +26,7 @@ fn usage_text() -> &'static str {
      \x20 rart-baker <子命令> [参数...]\n\
      \n\
      生产烘焙子命令（12）:\n\
-     \x20 build       <mesh.obj> --materials <csv> -o <bundle_dir>  一键流水线（预检→ART→MoD-ART→打包→门禁→报告）\n\
+     \x20 build       <mesh.obj> --materials <csv> -o <bundle_dir> [--fem]  一键流水线（预检→ART→MoD-ART→打包→门禁→报告）\n\
      \x20 art         <mesh.obj> --materials <csv> -o <out_dir>     自研 ART 形状因子与传递核积分\n\
      \x20 modart      <raves_dir> [--nev N]                         MoD-ART 模态求解（含延迟线）\n\
      \x20 bake        <raves_dir> -o <out.sabundle> [--nev N]       完整产物打包：ART→SSM→极点→残差→.sabundle\n\
@@ -137,7 +137,7 @@ fn cmd_build(args: &[String]) -> i32 {
             "--materials", "-o", "--work", "--points", "--rays", "--nev", "--fs",
             "--short-delay", "--temperature", "--humidity", "--air-at",
         ],
-        &[],
+        &["--fem"],
     ) {
         eprintln!("❌ {e}");
         return 2;
@@ -146,6 +146,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let (Some(mesh), Some(mats), Some(out)) = (args.get(1), get("--materials"), get("-o")) else {
         eprintln!("用法: rart-baker build <mesh.obj> --materials <materials.csv> -o <bundle_dir>");
         eprintln!("      [--work <dir>] [--points 20] [--rays 500] [--nev 6] [--fs 2000]");
+        eprintln!("      [--fem] 额外写入低频声压模态（≤120 Hz，0.25 m 体素）");
         eprintln!("      [--short-delay error|clamp|drop] [--temperature 20] [--humidity 50] [--air-at center|lower]");
         return 2;
     };
@@ -215,7 +216,12 @@ fn cmd_build(args: &[String]) -> i32 {
     };
     println!("=== 一键烘焙 ===");
     let t0 = std::time::Instant::now();
-    let o = match rart_baker::build(&opts) {
+    let result = if args.iter().any(|a| a == "--fem") {
+        rart_baker::pipeline::build_with_fem(&opts)
+    } else {
+        rart_baker::build(&opts)
+    };
+    let o = match result {
         Ok(o) => o,
         Err(e) => { eprintln!("❌ {e}"); return 1 }
     };

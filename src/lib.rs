@@ -24,6 +24,7 @@
 #[cfg(feature = "eval")]
 pub mod echo;
 pub mod error;
+mod fem_bake;
 #[cfg(feature = "eval")]
 pub mod iso3382;
 #[cfg(feature = "eval")]

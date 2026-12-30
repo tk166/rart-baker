@@ -567,7 +567,9 @@ fn cmd_modart(args: &[String]) -> rart_core::Result<()> {
     };
     println!("  极点停止策略：num_thresh={num_thresh:?} t60_thresh={t60_thresh:?}{}",
              if t60_thresh.is_none() { "（旧行为：必须凑够 nev 个）" } else { "" });
-    let (delays, short_touched) = rart_core::modart::ssm::integer_delays_with(&delays_f, fs, short_mode)?;
+    let plan = rart_core::modart::ssm::DelayPlan::new(&delays_f, fs, short_mode)?;
+    let delays = &plan.delays;
+    let short_touched = plan.touched;
     if short_touched > 0 {
         println!("  ⚠️ 延迟不足 3 个采样的路径 {short_touched} 条（{short_mode:?} 处理）");
     }
@@ -589,6 +591,7 @@ fn cmd_modart(args: &[String]) -> rart_core::Result<()> {
     // `[S1-B / REV-F4]` **与 `bake` 共用同一个求解步骤**。
     let materials = load_raves_materials(&dir.join("materials.csv"))?;
     let etendues = read_csv_floats(&dir.join("path_etendues.csv"))?;
+    let etendues = plan.weights(&etendues)?;
     let n_paths = delays.len();
     let recipe = ModartRecipe {
         fs, nev, short_delay: format!("{short_mode:?}"),
@@ -608,7 +611,7 @@ fn cmd_modart(args: &[String]) -> rart_core::Result<()> {
                 dir, fs, nev, t60_thresh, num_thresh, sigma: recipe.sigma,
                 stop_on_stagnation: recipe.stop_on_stagnation,
                 lu_backend: parse_lu(args)?,
-                materials: &materials, delays: &delays, etendues: &etendues, n_paths,
+                materials: &materials, plan: &plan, etendues: &etendues, n_paths,
             })?;
             ModartCache { recipe: recipe.clone(), modes: m.clone(), band_summary: bs.clone() }
                 .save(&dir.join(MODART_CACHE))?;
@@ -701,7 +704,7 @@ struct ModartRecipe {
     stop_on_stagnation: bool,
     n_paths: usize,
     delay_sum: u64,
-    /// 每个 kernel 的 (文件名, 字节数, mtime 秒)
+    /// (文件名, 字节数, kernel 的 mtime 秒或路径表的内容指纹)
     kernels: Vec<(String, u64, u64)>,
 }
 
@@ -734,9 +737,14 @@ impl ModartCache {
     }
 }
 
-/// 列出 `ART_kernel_band_*.mtx` 的指纹（按 band 升序）。
+/// 列出延迟、权重及各频带反射核的缓存指纹。
 fn kernel_fingerprints(dir: &std::path::Path) -> rart_core::Result<Vec<(String, u64, u64)>> {
     let mut out = Vec::new();
+    // 即使路径数、Σm 相同，删除位置或权重变化也会使模态缓存失效。
+    for name in ["path_delays.csv", "path_etendues.csv"] {
+        let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("读 {name}: {e}"))?;
+        out.push((name.to_owned(), bytes.len() as u64, rart_core::bundle::fnv1a64(&bytes)));
+    }
     let mut band = 1usize;
     while dir.join(format!("ART_kernel_band_{band}.mtx")).exists() {
         let name = format!("ART_kernel_band_{band}.mtx");
@@ -761,7 +769,7 @@ struct SolveCtx<'a> {
     stop_on_stagnation: bool,
     lu_backend: rart_core::modart::sparselu::LuBackend,
     materials: &'a rart_core::bundle::Materials,
-    delays: &'a [u32],
+    plan: &'a rart_core::modart::ssm::DelayPlan,
     etendues: &'a [f64],
     n_paths: usize,
 }
@@ -786,7 +794,8 @@ fn solve_poles_edc(c: SolveCtx<'_>) -> rart_core::Result<(
     let mut band = 1usize;
     while c.dir.join(format!("ART_kernel_band_{band}.mtx")).exists() {
         let kernel = read_mtx(&c.dir.join(format!("ART_kernel_band_{band}.mtx")))?;
-        let ss = rart_core::modart::ssm::build_ssm(&kernel, c.delays)?;
+        let kernel = c.plan.kernel(&kernel)?;
+        let ss = rart_core::modart::ssm::build_ssm(&kernel, &c.plan.delays)?;
 
         let t0 = std::time::Instant::now();
         // `[REV-F4]` 参数**这次真的传进求解器了**（旧 `cmd_modart` 只打印不传）。
@@ -874,11 +883,14 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
     };
     println!("  极点停止策略：num_thresh={num_thresh:?} t60_thresh={t60_thresh:?}{}",
              if t60_thresh.is_none() { "（旧行为：必须凑够 nev 个）" } else { "" });
-    let (delays, short_touched) = rart_core::modart::ssm::integer_delays_with(&delays_f, fs, short_mode)?;
+    let plan = rart_core::modart::ssm::DelayPlan::new(&delays_f, fs, short_mode)?;
+    let delays = &plan.delays;
+    let short_touched = plan.touched;
     if short_touched > 0 {
         println!("  ⚠️ 延迟不足 3 个采样的路径 {short_touched} 条（{short_mode:?} 处理）");
     }
     let etendues = read_csv_floats(&dir.join("path_etendues.csv"))?;
+    let etendues = plan.weights(&etendues)?;
     let n_paths = delays.len();
     println!("  路径数 {n_paths}，整数延迟 Σm = {}", delays.iter().sum::<u32>());
 
@@ -913,7 +925,7 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
                 dir, fs, nev, t60_thresh, num_thresh, sigma: recipe.sigma,
                 stop_on_stagnation: recipe.stop_on_stagnation,
                 lu_backend: parse_lu(args)?,
-                materials: &materials, delays: &delays, etendues: &etendues, n_paths,
+                materials: &materials, plan: &plan, etendues: &etendues, n_paths,
             })?;
             ModartCache { recipe: recipe.clone(), modes: m.clone(), band_summary: bs.clone() }
                 .save(&dir.join(MODART_CACHE))?;
@@ -922,7 +934,7 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
     };
     // 路径索引只需一次（几何量）
     let (idx, n_bad) = load_raves_path_indexing_lenient(
-        &dir.join("path_indexing.mtx"), n_paths)?;
+        &dir.join("path_indexing.mtx"), delays_f.len())?;
     println!("  路径索引：{n_bad} 个无效项（raves 用 0 表示）");
     if all_modes.is_empty() {
         return Err("找不到任何 ART_kernel_band_*.mtx".into());
@@ -931,7 +943,7 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
     // 用 PathTable 表达索引（`-1` 会让 RAC 输出恒为零，见 NOTE_neg1_blackout.md）
     let n_tri = mesh.num_triangles();
     let mut pairs: Vec<Option<u32>> = idx.iter()
-        .map(|&v| if v < 0 { None } else { Some(v as u32) }).collect();
+        .map(|&v| plan.slot(v as usize)).collect();
     // ── 无效对（同平面相邻 / 被遮挡）的槽位分配
     //
     // ⚠️⚠️ `[2026-12-14 实测，CR4]` 旧实现给**每个**无效对一条独立槽位
@@ -959,9 +971,13 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
     };
     let mut next_slot = all_modes.first().map_or(0, |m| m.left.len());
     let n_invalid = pairs.iter().filter(|p| p.is_none()).count();
+    let mut dropped_slots = Vec::new();
     let (extra, planar_slots) = if invalid_slots == "per-pair" {
-        for p in pairs.iter_mut() {
+        for (p, &original) in pairs.iter_mut().zip(&idx) {
             if p.is_none() {
+                if original >= 0 {
+                    dropped_slots.push(next_slot);
+                }
                 *p = Some(next_slot as u32);
                 next_slot += 1;
             }
@@ -991,6 +1007,11 @@ fn cmd_bake(args: &[String]) -> rart_core::Result<()> {
             };
             m.left.extend(std::iter::repeat(ml).take(extra));
             m.right.extend(std::iter::repeat(mr).take(extra));
+            // per-pair 对原有无效对仍填均值，但主动丢弃的路径不得重新注入能量。
+            for &slot in &dropped_slots {
+                m.left[slot] = 0.0;
+                m.right[slot] = 0.0;
+            }
         }
     }
     let table = rart_core::bundle::PathTable {
@@ -1130,7 +1151,7 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
         .or_else(|| std::env::var("SACORE_SAMPLER").ok())
     {
         Some(o) => rart_core::art::sampler::SamplerStyle::parse(&o)
-            .ok_or_else(|| format!("未知采样器 {o}（可选 raves / golden）"))?,
+            .ok_or_else(|| format!("未知采样器 {o}（可选 raves / golden / interior）"))?,
         None => rart_core::art::sampler::SamplerStyle::Raves,
     };
     if let Some(sv) = sweep_s {
@@ -1198,12 +1219,12 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
              if (air_at - 1.0).abs() < 1e-12 { "fc（中心）".to_string() }
              else if (air_at - std::f64::consts::SQRT_2).abs() < 1e-12 { "fc/√2（下边界）".to_string() }
              else { format!("fc/{air_at:.4}") });
-    println!("  逃逸射线 {}/{} = {:.2}%（几何开口的直接指标）",
+    println!("  逃逸射线 {}/{} = {:.2}%（含边界采样与几何开口）",
              model.raw_escaped, model.raw_total_rays,
              if model.raw_total_rays > 0 { model.raw_escaped as f64 / model.raw_total_rays as f64 * 100.0 } else { 0.0 });
     println!("  积分完成 {:?}：{} 个 patch，{} 条可见路径",
              t.elapsed(), model.num_patches, model.num_paths);
-    println!("  列和归一化最大偏差 {:.2e}", model.column_sum_max_dev);
+    println!("  归一化前列和最大偏差 {:.2e}", model.column_sum_max_dev);
     // `[EVAL18 §4quinquies]` MFP 的两种可见性口径。两者差异大 ⇒ 采样太稀（见 kernel.rs 的注释）。
     println!("  平均自由程（MFP）交集口径 {} m / 并集口径 {} m{}",
              fmt3(model.mfp_intersect), fmt3(model.mfp_union),

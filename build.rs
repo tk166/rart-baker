@@ -17,7 +17,7 @@ fn main() {
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let core: Option<PathBuf> = std::env::var("RART_CORE_DIR").ok().map(PathBuf::from).or_else(|| {
-        ["../261211-rart-core", "vendor/rart-core", "../rart-core"]
+        ["../rart-core", "vendor/rart-core", "../261211-rart-core"]
             .iter()
             .map(|c| manifest.join(c))
             .find(|p| p.join("Cargo.toml").exists())
@@ -34,11 +34,9 @@ fn main() {
     }
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // Windows GNU resolves solver DLLs via PATH. Only Darwin uses dylib rpaths.
     if target_os != "macos" {
-        panic!(
-            "rart-baker 当前短期锁定 macOS（依赖 rart-core/native-solvers 的 Accelerate 与 macOS dylib），\
-             不支持目标平台 `{target_os}`。"
-        );
+        return;
     }
 
     let arpack_dir = std::env::var("ARPACK_LIB_DIR")

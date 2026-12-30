@@ -24,7 +24,7 @@ fn main() {
 
     // rart-core 的 arpack / superlu
     let core = std::env::var("RART_CORE_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../261211-rart-core")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rart-core")
     });
     for sub in ["arpack", "superlu"] {
         let d = core.join("tools").join(sub).join("dist");

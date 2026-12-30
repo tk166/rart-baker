@@ -313,6 +313,16 @@ pub struct TiltRow {
 /// 若 `opts.work` 非空，会额外将 ART 中间量（`path_*.csv` / `ART_kernel_band_*.mtx`）
 /// 写出到工作目录供离线排查；若 `opts.work` 为空，则全程纯内存执行。
 pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
+    build_inner(opts, false)
+}
+
+/// 与 build 相同，另求低频声压模态并写入 fem_modes.bin。
+/// 沿用 fem 评估的 0.25 m 体素、120 Hz 上限、60 个候选特征对和 0.5 m 采样。
+pub fn build_with_fem(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
+    build_inner(opts, true)
+}
+
+fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerError> {
     if !opts.mesh.exists() {
         return Err(BakerError::new(
             Stage::Load,
@@ -393,12 +403,15 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
             ));
         }
     };
-    let (delays, _short_touched) =
-        rart_core::modart::ssm::integer_delays_with(&model.path_delays, opts.fs, short_mode)
-            .map_err(|e| BakerError::new(Stage::Modal, e))?;
-    let n_paths = model.num_paths;
-    let et_f32: Vec<f32> = model.path_etendues.iter().map(|&x| x as f32).collect();
-    let weights = &model.path_etendues;
+    let plan = rart_core::modart::ssm::DelayPlan::new(&model.path_delays, opts.fs, short_mode)
+        .map_err(|e| BakerError::new(Stage::Modal, e))?;
+    if plan.touched > 0 {
+        eprintln!("短路径 {short_mode:?} 处理 {} 条", plan.touched);
+    }
+    let n_paths = plan.delays.len();
+    let weights = plan.weights(&model.path_etendues)
+        .map_err(|e| BakerError::new(Stage::Modal, e))?;
+    let et_f32: Vec<f32> = weights.iter().map(|&x| x as f32).collect();
     let edc_rec = rart_core::modart::edc::Recursion {
         fs: opts.fs,
         steps: ((opts.fs * 4.0) as usize).max(4000),
@@ -411,7 +424,9 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     let mut band_summary = Vec::new();
     for (bi, bk) in model.band_kernels.iter().enumerate() {
         let band = bi + 1;
-        let ss = rart_core::modart::ssm::build_ssm(&bk.kernel, &delays)
+        let kernel = plan.kernel(&bk.kernel)
+            .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band}: {e}")))?;
+        let ss = rart_core::modart::ssm::build_ssm(&kernel, &plan.delays)
             .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band} 建 SSM 失败: {e}")))?;
 
         let mut arp = rart_core::modart::arpack::ArpackSolver::default();
@@ -422,7 +437,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
             .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band} ARPACK 失败: {e}")))?;
 
         let ropts = rart_core::modart::residue::ResidueOpts {
-            kernel: &bk.kernel,
+            kernel: &kernel,
             etendues: &et_f32,
             num_paths: n_paths,
         };
@@ -432,7 +447,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
         let poles = rart_core::modart::residue::to_poles(&set, &res, &bands, opts.fs)
             .map_err(|e| BakerError::new(Stage::Modal, format!("频段 {band} 极点转换失败: {e}")))?;
 
-        let dec = rart_core::modart::edc::energy_decay2(&ss, weights, edc_rec);
+        let dec = rart_core::modart::edc::energy_decay2(&ss, &weights, edc_rec);
         let r = rart_core::modart::edc::fit_edc_checked(
             &dec.energy,
             edc_rec.fs,
@@ -470,8 +485,8 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     for i in 0..np {
         for j in 0..np {
             let v = model.path_indexing[i + j * np];
-            if v > 0 && (v as usize) <= n_paths {
-                pairs[i * np + j] = Some((v - 1) as u32);
+            if v > 0 {
+                pairs[i * np + j] = plan.slot((v - 1) as usize);
             }
         }
     }
@@ -528,6 +543,12 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
     recipe.skip_mode = Some("per-patch".into());
     recipe.geom_hash = Some(geom_hash);
 
+    let fem_modes = if with_fem {
+        Some(crate::fem_bake::solve(&mesh, &mats)
+            .map_err(|e| BakerError::new(Stage::Modal, format!("FEM: {e}")))?)
+    } else {
+        None
+    };
     let mut bundle = Bundle {
         manifest: rart_core::bundle::Manifest {
             version: FORMAT_VERSION,
@@ -545,7 +566,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
             paths: Some(table),
         },
         kernels: None,
-        fem_modes: None,
+        fem_modes,
         topology: rart_core::bundle::Topology {
             open_edges: rart_core::prep::repair::count_open_edges(&mesh),
             nonmanifold_edges: rart_core::prep::repair::count_nonmanifold_edges(&mesh),

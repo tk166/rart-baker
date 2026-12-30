@@ -230,5 +230,31 @@ wall,0.50,0.50,0.50,0.50,0.50,0.50
                 "频段 {} Hz T60 异常: {:?}", row.band_hz, row);
     }
 
+    assert!(outcome.bundle.fem_modes.is_none());
+    assert!(!out_dir.join(Bundle::FEM_MODES).exists());
+
+    // 降低采样率，使相邻面路径被删除、对面路径保留，同时验证 FEM 独立段。
+    let drop_opts = rart_baker::BuildOpts { fs: 350.0, short_delay: "drop".into(), ..opts };
+    let with_fem = rart_baker::pipeline::build_with_fem(&drop_opts).expect("FEM 鞋盒烘焙");
+    assert!(with_fem.bundle.manifest.files.contains_key(Bundle::FEM_MODES));
+    let disk = Bundle::read(&out_dir).expect("读回并校验清单");
+    let kept = disk.manifest.recipe.num_paths.unwrap();
+    assert!(kept > 0 && kept < outcome.bundle.manifest.recipe.num_paths.unwrap());
+    let paths = disk.poles.paths.as_ref().unwrap();
+    assert_eq!(paths.num_slots, kept + 1);
+    assert!(paths.pairs.iter().flatten().all(|&slot| slot as usize <= kept));
+    for pole in &disk.poles.modes {
+        assert_eq!((pole.left[kept], pole.right[kept]), (0.0, 0.0));
+    }
+    let modes = disk.fem_modes.expect("fem_modes.bin");
+    modes.validate().unwrap();
+    assert!(modes.n_modes() > 0);
+    assert!(modes.freq_hz.iter().all(|&f| f <= 120.0));
+    assert!(modes.psi.iter().any(|v| v.abs() > 1e-6));
+    assert!(modes.zeta.iter().any(|&z| z > 0.0));
+    // 6 m 长边的首个轴向模态。
+    let first = modes.freq_hz.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!((first - 343.2 / 12.0).abs() < 1.0, "首阶频率 {first}");
+
     let _ = std::fs::remove_dir_all(&base);
 }
