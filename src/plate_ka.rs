@@ -350,6 +350,42 @@ fn group_center_and_extents(mesh: &MeshData, g: &PlaneGroup) -> Option<([f64; 3]
     Some((c, 0.5 * (hi1 - lo1), 0.5 * (hi2 - lo2)))
 }
 
+/// Direction from `src` to the **actual first-hop point** of the specular chain.
+///
+/// Unfolds the receiver through the chain in reverse (reflect `rcv` across the last plate first,
+/// then across the previous ones) and intersects the resulting straight `src → image_receiver`
+/// path with the **first** plate. The geometric-optics fallback has to radiate along this
+/// direction: for off-axis sources / tilted chains it differs from "towards plate 0's centroid" by
+/// tens of degrees, which a directional source would weight wrongly.
+///
+/// Returns `None` for a degenerate (parallel / self-side) unfolding so callers can fall back.
+fn first_hop_direction(
+    groups: &[PlaneGroup], chain: &[(u32, f64)], src: [f64; 3], rcv: [f64; 3],
+) -> Option<[f64; 3]> {
+    if chain.is_empty() { return None }
+    let mut img = rcv;
+    for &(gi_u, _) in chain.iter().rev() {
+        let g = &groups[gi_u as usize];
+        let n = unit(g.normal);
+        let d = dot(n, img) - g.offset;
+        img = [img[0] - 2.0 * d * n[0], img[1] - 2.0 * d * n[1], img[2] - 2.0 * d * n[2]];
+    }
+    let g0 = &groups[chain[0].0 as usize];
+    let n0 = unit(g0.normal);
+    let den = dot(n0, sub(img, src));
+    if den.abs() < 1e-12 { return None }
+    let t = (g0.offset - dot(n0, src)) / den;
+    if !(0.0..=1.0).contains(&t) { return None }
+    let v = [
+        t * (img[0] - src[0]),
+        t * (img[1] - src[1]),
+        t * (img[2] - src[2]),
+    ];
+    let l = norm(v);
+    if l < 1e-12 { return None }
+    Some([v[0] / l, v[1] / l, v[2] / l])
+}
+
 /// Fresnel-slope adaptive 1D Gauss-Legendre order along `(e1, e2)` for plate `g` at octave band `b`.
 /// Returns `(n1_req, n2_req)` **uncapped** so callers can detect when a plate is so large relative
 /// to wavelength (`max(n1_req, n2_req) > n_cap`) that geometric optics is already exact and
@@ -395,33 +431,163 @@ fn adaptive_gl_orders_uncapped(
     (n1, n2)
 }
 
-/// Symmetric pairwise geometric kernel between two plates `(g_lo, g_hi)`:
-/// `dist[i_hi * n_lo + i_lo]` and `obl[i_hi * n_lo + i_lo] = sqrt(cos_out * cos_in) / dist`.
+/// Reuse sin/cos only for bit-identical distances. A dense prefix with few
+/// repeats is typical of tilted plates, where the direct loop is cheaper.
+/// Empty indices mean that distances are still in matrix order.
+fn index_equal_distances(dist: &mut Vec<f64>) -> Vec<usize> {
+    if dist.len() < 1024 {
+        return Vec::new();
+    }
+    let mut ids = HashMap::new();
+    let mut unique = Vec::new();
+    let mut indices = Vec::new();
+    for &r in dist.iter() {
+        let index = ids.entry(r.to_bits()).or_insert_with(|| {
+            unique.push(r);
+            unique.len() - 1
+        });
+        indices.push(*index);
+        if indices.len() == 1024 && unique.len() > 768 {
+            return Vec::new();
+        }
+    }
+    *dist = unique;
+    indices
+}
+
+/// Distances may be indexed, but obliquity always stays in matrix order.
 struct PairGeom {
     dist: Vec<f64>,
+    phase_indices: Vec<usize>,
     obl_over_r: Vec<f64>,
+}
+
+/// Cache key for **one adaptive-order sampling of a plate**.
+///
+/// `(band, group)` alone is *not* a valid key: the Fresnel-slope order depends on the two
+/// neighbours of that plate inside the chain (`n1 x n2` Gauss–Legendre nodes per band), so the
+/// same plane group may legitimately need different orders in different chains — and even at two
+/// positions of one chain (`A → B → A`). Keying without the orders let the first chain to touch a
+/// plate decide the sampling of every later one (chain-order dependence): the next caller silently
+/// reused a too-coarse grid (aliasing) or paid for one that was unnecessarily fine.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PlateSampleKey {
+    band: usize,
+    group: usize,
+    n1: usize,
+    n2: usize,
+}
+
+impl PlateSampleKey {
+    fn new(band: usize, group: usize, n1: usize, n2: usize) -> Self {
+        Self { band, group, n1, n2 }
+    }
+
+    /// Canonical side ordering (group first, then orders) for the symmetric pair tables.
+    fn is_lower_side_of(&self, other: &Self) -> bool {
+        (self.group, self.n1, self.n2) <= (other.group, other.n1, other.n2)
+    }
+}
+
+/// Geometric pair-table key: band + the two *sampled* plates.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PairGeomKey {
+    band: usize,
+    lo: PlateSampleKey,
+    hi: PlateSampleKey,
+}
+
+/// Complex propagator key: geometric table + sub-band index (frequency).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PairMatKey {
+    band: usize,
+    sub: usize,
+    lo: PlateSampleKey,
+    hi: PlateSampleKey,
+}
+
+/// Canonical `(lo, hi)` side order of a pair, so `(A, B)` and `(B, A)` hit the same table.
+fn ordered_pair_sides(a: PlateSampleKey, b: PlateSampleKey) -> (PlateSampleKey, PlateSampleKey) {
+    if a.is_lower_side_of(&b) { (a, b) } else { (b, a) }
 }
 
 /// Reusable cache for multi-order cascaded Kirchhoff chains within one `(mesh, c, ns)` evaluation.
 /// Shares sampled plate nodes AND symmetric `(A <-> B)` complex propagator matrices across all chains!
+///
+/// Every entry is keyed by the **adaptive orders it was sampled with**, so results cannot depend on
+/// the order in which chains are evaluated (see [`PlateSampleKey`]).
 pub struct KaChainCache {
+    // Only enabled inside one job with fixed source, aim and directivity.
+    prefixes: Option<HashMap<(usize, Vec<(PlateSampleKey, u64)>), Vec<(f64, f64)>>>,
+    shared_orders: HashMap<(usize, usize), (usize, usize)>,
     ns: usize,
     n_cap: usize,
-    /// Sampled nodes `(q, weight)` per `(band, group_idx)`.
-    plates: HashMap<(usize, usize), Vec<([f64; 3], f64)>>,
-    /// Symmetric geometric table per `(band, g_lo, g_hi)`.
-    pair_geom: HashMap<(usize, usize, usize), PairGeom>,
+    /// Sampled nodes `(q, weight)` per adaptive sampling key `(band, group, n1, n2)`.
+    plates: HashMap<PlateSampleKey, Vec<([f64; 3], f64)>>,
+    /// Symmetric geometric table per `(band, lo, hi)` sampling pair.
+    pair_geom: HashMap<PairGeomKey, PairGeom>,
     /// Complex propagator `(+j k / 2pi) * sqrt(cos_out * cos_in) * exp(-j k d) / d`
-    /// stored as flat `[re, im]` pairs for `(band, sub_idx, g_lo, g_hi)`, layout `[i_hi * n_lo + i_lo]`.
-    pair_mat: HashMap<(usize, usize, usize, usize), Vec<(f64, f64)>>,
+    /// stored as flat `[re, im]` pairs for `(band, sub_idx, lo, hi)`, layout `[i_hi * n_lo + i_lo]`.
+    pair_mat: HashMap<PairMatKey, Vec<(f64, f64)>>,
     pub n_pairs_built: usize,
 }
 
+
+#[allow(clippy::too_many_arguments)]
+fn sample_orders(
+    mesh: &MeshData, groups: &[PlaneGroup], chain: &[(u32, f64)], src: [f64; 3],
+    rcv: [f64; 3], c: f64, b: usize, f_hi: f64, cap: usize,
+    pos_keys: &mut Vec<PlateSampleKey>,
+) -> Option<bool> {
+    let m = chain.len();
+    // Precompute plate centers/radii once for adaptive Gauss-Legendre sizing.
+    let mut centers = Vec::with_capacity(m);
+    let mut radii = Vec::with_capacity(m);
+    for &(gi_u, _) in chain {
+        let (ctr, hw1, hw2) = group_center_and_extents(mesh, &groups[gi_u as usize])?;
+        centers.push(ctr);
+        radii.push(hw1.max(hw2));
+    }
+
+    pos_keys.clear();
+    for j in 0..m {
+        let gi = chain[j].0 as usize;
+        let (p_prev, r_prev) = if j == 0 { (src, 0.0) } else { (centers[j - 1], radii[j - 1]) };
+        let (p_next, r_next) = if j + 1 == m { (rcv, 0.0) } else { (centers[j + 1], radii[j + 1]) };
+        let (n1, n2) = adaptive_gl_orders_uncapped(mesh, &groups[gi], f_hi, c, p_prev, r_prev, p_next, r_next);
+        if n1 > cap || n2 > cap {
+            return Some(false);
+        }
+        pos_keys.push(PlateSampleKey::new(b, gi, n1, n2));
+    }
+    Some(true)
+}
+
 impl KaChainCache {
+    // All chains in a job share the finest required grid for each plate and band.
+    // Exclude bands that fall back to geometric optics before computing the maxima.
+    fn plan_chain(&mut self, mesh: &MeshData, groups: &[PlaneGroup], chain: &[(u32, f64)],
+                  src: [f64; 3], rcv: [f64; 3], c: f64) {
+        let mut keys = Vec::with_capacity(chain.len());
+        for b in 0..N_BANDS {
+            let f_hi = *self.subband_freqs(b).last().unwrap();
+            if sample_orders(mesh, groups, chain, src, rcv, c, b, f_hi, self.n_cap, &mut keys) != Some(true) {
+                continue;
+            }
+            for k in &keys {
+                let order = self.shared_orders.entry((b, k.group)).or_default();
+                order.0 = order.0.max(k.n1);
+                order.1 = order.1.max(k.n2);
+            }
+        }
+    }
+
     pub fn new(ns: usize, n_cap: usize) -> Self {
         Self {
             ns: ns.max(1),
             n_cap: n_cap.max(4),
+            prefixes: None,
+            shared_orders: HashMap::new(),
             plates: HashMap::new(),
             pair_geom: HashMap::new(),
             pair_mat: HashMap::new(),
@@ -440,24 +606,39 @@ impl KaChainCache {
         }
     }
 
-    fn ensure_plate(
-        &mut self, mesh: &MeshData, groups: &[PlaneGroup], band: usize, gi: usize, n1: usize, n2: usize,
-    ) {
-        self.plates.entry((band, gi)).or_insert_with(|| sample_points_gl(mesh, &groups[gi], n1, n2));
+    /// Ensure `key.group` is sampled at exactly the adaptive orders `key.n1 x key.n2`.
+    ///
+    /// The orders are part of the key (see [`PlateSampleKey`]): an earlier chain that only needed a
+    /// coarser grid must never decide the sampling of a later chain that needs a finer one — and the
+    /// same plate may appear at two positions of one chain with two different orders.
+    /// Returns the number of sampled nodes (`0` = the group has no sampled point).
+    fn ensure_plate(&mut self, mesh: &MeshData, groups: &[PlaneGroup], key: PlateSampleKey) -> usize {
+        let g = &groups[key.group];
+        self.plates
+            .entry(key)
+            .or_insert_with(|| sample_points_gl(mesh, g, key.n1, key.n2))
+            .len()
     }
 
+    /// Build the complex propagator for the sampling pair `(key.lo, key.hi)`.
+    ///
+    /// The key carries both plates' **sampling orders**: the propagator rows/columns are indexed by
+    /// the actual nodes, so a table built from one sampling must never be reused by another.
+    /// `(A, B)` and `(B, A)` canonicalize to the same table (`lo.group <= hi.group`).
     fn ensure_pair_mat(
-        &mut self, groups: &[PlaneGroup], band: usize, sub_idx: usize, freq_hz: f64, c: f64, ga: usize, gb: usize,
+        &mut self, groups: &[PlaneGroup], key: PairMatKey, freq_hz: f64, c: f64,
     ) {
-        let (g_lo, g_hi) = if ga <= gb { (ga, gb) } else { (gb, ga) };
-        if self.pair_mat.contains_key(&(band, sub_idx, g_lo, g_hi)) {
+        let (lo, hi) = ordered_pair_sides(key.lo, key.hi);
+        let key = PairMatKey { band: key.band, sub: key.sub, lo, hi };
+        let geom_key = PairGeomKey { band: key.band, lo, hi };
+        if self.pair_mat.contains_key(&key) {
             return;
         }
-        if !self.pair_geom.contains_key(&(band, g_lo, g_hi)) {
-            let pts_lo = &self.plates[&(band, g_lo)];
-            let pts_hi = &self.plates[&(band, g_hi)];
-            let n_lo_v = unit(groups[g_lo].normal);
-            let n_hi_v = unit(groups[g_hi].normal);
+        if !self.pair_geom.contains_key(&geom_key) {
+            let pts_lo = &self.plates[&lo];
+            let pts_hi = &self.plates[&hi];
+            let n_lo_v = unit(groups[lo.group].normal);
+            let n_hi_v = unit(groups[hi.group].normal);
             let n_lo = pts_lo.len();
             let n_hi = pts_hi.len();
             let mut dist = vec![0.0_f64; n_hi * n_lo];
@@ -474,12 +655,27 @@ impl KaChainCache {
                     obl_over_r[row + il] = (ci * co).sqrt() / r;
                 }
             }
-            self.pair_geom.insert((band, g_lo, g_hi), PairGeom { dist, obl_over_r });
+            let phase_indices = if self.ns > 1 {
+                index_equal_distances(&mut dist)
+            } else {
+                Vec::new()
+            };
+            self.pair_geom.insert(geom_key, PairGeom { dist, phase_indices, obl_over_r });
             self.n_pairs_built += 1;
         }
-        let pg = &self.pair_geom[&(band, g_lo, g_hi)];
+        let pg = &self.pair_geom[&geom_key];
         let k = 2.0 * PI * freq_hz / c;
         let pref = k / (2.0 * PI);
+        if !pg.phase_indices.is_empty() {
+            let phases: Vec<_> = pg.dist.iter().map(|&r| (k * r).sin_cos()).collect();
+            let mat = pg.phase_indices.iter().zip(&pg.obl_over_r).map(|(&i, &obr)| {
+                let (sin, cos) = phases[i];
+                let amp = pref * obr;
+                (amp * sin, amp * cos)
+            }).collect();
+            self.pair_mat.insert(key, mat);
+            return;
+        }
         let mut mat = Vec::with_capacity(pg.dist.len());
         for (&r, &obr) in pg.dist.iter().zip(&pg.obl_over_r) {
             if r < 1e-9 {
@@ -491,7 +687,7 @@ impl KaChainCache {
                 mat.push((amp * sin, amp * cos));
             }
         }
-        self.pair_mat.insert((band, sub_idx, g_lo, g_hi), mat);
+        self.pair_mat.insert(key, mat);
     }
 }
 
@@ -523,6 +719,8 @@ pub fn plate_ka_chain_subbands(
     //   * Small finite reflectors & perforated canopies (`area <= 12 m²`, e.g., RS2/RS3/RS4) and
     //     low-frequency bands (`max(n1, n2) <= n_cap`) run exact per-band `λ/6` uniform KA with
     //     hoisted directivity lookup (zero gap-aliasing, 4–20x faster than global 4 kHz grid!).
+    let mut out: [Vec<(f64, f64)>; N_BANDS] = std::array::from_fn(|_| vec![(0.0, 0.0); ns]);
+    let mut uniform_band = [false; N_BANDS];
     if m == 1 {
         let (gi_u, theta_spec) = chain[0];
         let g = &groups[gi_u as usize];
@@ -532,14 +730,16 @@ pub fn plate_ka_chain_subbands(
         } else {
             true
         };
-        if use_uniform {
+        // Outside a finite plate there is no geometric mirror. Integrate only
+        // the overflowing bands on the uniform grid, keeping GL for the rest.
+        let sph_opt = specular_point(g, src, rcv);
+        let sph_in = sph_opt.and_then(|p|
+            rart_core::geom::early::point_in_group_tri(mesh, g, p, 1e-3)).is_some();
+        if use_uniform || !sph_in {
             let n_v = unit(g.normal);
             let mat = absorber.index_of(&g.material);
             let has_sub = dir.has_sub_bands();
-            let sph_opt = specular_point(g, src, rcv);
-            let sph_in = sph_opt
-                .map(|sph| rart_core::geom::early::point_in_group_tri(mesh, g, sph, 1e-3).is_some())
-                .unwrap_or(false);
+
             let d_s_m = dot(g.normal, src) - g.offset;
             let img_m = [
                 src[0] - 2.0 * d_s_m * g.normal[0],
@@ -551,12 +751,14 @@ pub fn plate_ka_chain_subbands(
                 .map(|sph| unit(sub(sph, src)))
                 .unwrap_or_else(|| unit(sub(rcv, img_m)));
 
-            let mut out: [Vec<(f64, f64)>; N_BANDS] = std::array::from_fn(|_| vec![(0.0, 0.0); ns]);
+
             let mut any_hit = false;
             for b in 0..N_BANDS {
                 let freqs = cache.subband_freqs(b);
                 let f_hi = *freqs.last().unwrap_or(&CENTERS[b]);
                 let (n1_req, n2_req) = adaptive_gl_orders_uncapped(mesh, g, f_hi, c, src, 0.0, rcv, 0.0);
+                if !use_uniform && n1_req.max(n2_req) <= cache.n_cap { continue; }
+                uniform_band[b] = true;
                 // Large architectural surface in high-Fresnel regime: hand off cleanly to exact GO mirror.
                 if g.area > 12.0 && (n1_req > cache.n_cap || n2_req > cache.n_cap) {
                     if sph_in {
@@ -612,7 +814,7 @@ pub fn plate_ka_chain_subbands(
                     }
                 }
             }
-            return if any_hit { Some(out) } else { None };
+            if use_uniform { return any_hit.then_some(out); }
         }
     }
 
@@ -623,15 +825,6 @@ pub fn plate_ka_chain_subbands(
         if let Some(sep_out) = try_separable_parallel_rect_chain(mesh, groups, chain, src, rcv, absorber, c, dir, aim, cache) {
             return Some(sep_out);
         }
-    }
-
-    // Precompute plate centers/radii once for adaptive Gauss-Legendre sizing.
-    let mut centers = Vec::with_capacity(m);
-    let mut radii = Vec::with_capacity(m);
-    for &(gi_u, _) in chain {
-        let (ctr, hw1, hw2) = group_center_and_extents(mesh, &groups[gi_u as usize])?;
-        centers.push(ctr);
-        radii.push(hw1.max(hw2));
     }
 
     // Per-bounce specular reflection magnitude (symmetric under src <-> rcv!).
@@ -645,27 +838,29 @@ pub fn plate_ka_chain_subbands(
         }
     }
 
-    let mut out: [Vec<(f64, f64)>; N_BANDS] = std::array::from_fn(|_| vec![(0.0, 0.0); ns]);
+
+    // Adaptive sampling key **per chain position** (not per group): the required order of a plate
+    // depends on its two neighbours, so `A → B → A` needs two different samplings of `A`, and two
+    // chains through `A` with different neighbours need different ones too.
+    let mut pos_keys: Vec<PlateSampleKey> = Vec::with_capacity(m);
 
     for b in 0..N_BANDS {
+        if uniform_band[b] { continue; }
         let freqs = cache.subband_freqs(b);
         let f_hi = *freqs.last().unwrap_or(&CENTERS[b]);
 
-        // Ensure all plates in this chain are sampled for band `b` without aliasing.
+        // Size the quadrature of every plate in this chain for band `b` without aliasing.
         // If any plate is so large relative to wavelength that `max(n1, n2) > n_cap` (> ~15 Fresnel cycles),
         // hand off cleanly for band `b` to the exact phase-coherent geometric mirror limit (zero aliasing!).
-        let mut req_orders = Vec::with_capacity(m);
-        let mut exceeds_cap = false;
-        for j in 0..m {
-            let gi = chain[j].0 as usize;
-            let (p_prev, r_prev) = if j == 0 { (src, 0.0) } else { (centers[j - 1], radii[j - 1]) };
-            let (p_next, r_next) = if j + 1 == m { (rcv, 0.0) } else { (centers[j + 1], radii[j + 1]) };
-            let (n1, n2) = adaptive_gl_orders_uncapped(mesh, &groups[gi], f_hi, c, p_prev, r_prev, p_next, r_next);
-            if n1 > cache.n_cap || n2 > cache.n_cap {
-                exceeds_cap = true;
-                break;
+        let exceeds_cap = !sample_orders(mesh, groups, chain, src, rcv, c, b, f_hi,
+            cache.n_cap, &mut pos_keys)?;
+        if m > 1 {
+            for key in &mut pos_keys {
+                if let Some(&(x, y)) = cache.shared_orders.get(&(b, key.group)) {
+                    key.n1 = key.n1.max(x);
+                    key.n2 = key.n2.max(y);
+                }
             }
-            req_orders.push((gi, n1, n2));
         }
         if exceeds_cap {
             // Exact geometric-optics mirror fallback for this band (exact in the large-plate / high-Fresnel limit).
@@ -677,7 +872,12 @@ pub fn plate_ka_chain_subbands(
             }
             let d_tot = norm(sub(rcv, img)).max(1e-9);
             let r_prod: f64 = bounce_refl.iter().map(|br| br[b]).product();
-            let launch_dir = unit(sub(centers[0], src));
+            // Radiate along the **real first hop** of the specular chain, not towards plate 0's
+            // centroid: with an off-axis source the two directions differ by tens of degrees.
+            let launch_dir = match first_hop_direction(groups, chain, src, rcv) {
+                Some(direction) => direction,
+                None => unit(sub(group_center_and_extents(mesh, &groups[chain[0].0 as usize])?.0, src)),
+            };
             let amp_base = r_prod / d_tot;
             for (si, &f) in freqs.iter().enumerate() {
                 let (dr, di) = dir.gain_complex_at_freq(launch_dir, aim, b, f);
@@ -687,15 +887,16 @@ pub fn plate_ka_chain_subbands(
             }
             continue;
         }
-        for (gi, n1, n2) in req_orders {
-            cache.ensure_plate(mesh, groups, b, gi, n1, n2);
-            if cache.plates[&(b, gi)].is_empty() { return None }
+        for &pk in &pos_keys {
+            if cache.ensure_plate(mesh, groups, pk) == 0 { return None }
         }
+        let key0 = pos_keys[0];
+        let keym = pos_keys[m - 1];
 
         // Precompute source -> plate 0 geometry + directivity cell ONCE per point!
         let g0 = chain[0].0 as usize;
         let n0_v = unit(groups[g0].normal);
-        let pts0 = &cache.plates[&(b, g0)];
+        let pts0 = &cache.plates[&key0];
         let mut r0_vec = Vec::with_capacity(pts0.len());
         let mut a0_vec = Vec::with_capacity(pts0.len());
         let mut cell0_vec = Vec::with_capacity(pts0.len());
@@ -725,7 +926,7 @@ pub fn plate_ka_chain_subbands(
         // Precompute plate (m-1) -> receiver geometry (reused across all subbands!).
         let gm = chain[m - 1].0 as usize;
         let nm_v = unit(groups[gm].normal);
-        let ptsm = &cache.plates[&(b, gm)];
+        let ptsm = &cache.plates[&keym];
         let mut rm_vec = Vec::with_capacity(ptsm.len());
         let mut am_vec = Vec::with_capacity(ptsm.len());
         for &(qm, wm) in ptsm {
@@ -760,22 +961,34 @@ pub fn plate_ka_chain_subbands(
 
             // Step 1..m-1: propagate plate j -> plate j+1 using cached symmetric T_{g_lo <-> g_hi}
             for j in 0..(m - 1) {
-                let ga = chain[j].0 as usize;
-                let gb = chain[j + 1].0 as usize;
-                cache.ensure_pair_mat(groups, b, si, f, c, ga, gb);
-                let (g_lo, g_hi) = if ga <= gb { (ga, gb) } else { (gb, ga) };
+                // Per-position samplings: a chain may revisit a group (`A → B → A`) with different orders.
+                let ka = pos_keys[j];
+                let kb = pos_keys[j + 1];
+                let (lo, hi) = ordered_pair_sides(ka, kb);
+                let mkey = PairMatKey { band: b, sub: si, lo, hi };
+                // Incident field excludes the destination reflection.
+                let prefix = cache.prefixes.as_ref().map(|_| (si, pos_keys[..=j + 1].iter()
+                    .enumerate().map(|(i, &key)| (key, if i <= j { bounce_refl[i][b].to_bits() } else { 0 }))
+                    .collect::<Vec<_>>()));
+                if let (Some(key), Some(map)) = (&prefix, &cache.prefixes) {
+                    if let Some(field) = map.get(key) {
+                        u.clone_from(field);
+                        continue;
+                    }
+                }
+                cache.ensure_pair_mat(groups, mkey, f, c);
                 let refl_j = bounce_refl[j][b];
-                let pts_a = &cache.plates[&(b, ga)];
+                let pts_a = &cache.plates[&ka];
                 let n_a = pts_a.len();
-                let n_b = cache.plates[&(b, gb)].len();
+                let n_b = cache.plates[&kb].len();
                 // Scale input u by R_j * w_a
                 let u_w: Vec<(f64, f64)> = u.iter().zip(pts_a).map(|(&(ur, ui), &(_, wa))| {
                     let s = refl_j * wa;
                     (ur * s, ui * s)
                 }).collect();
-                let mat = &cache.pair_mat[&(b, si, g_lo, g_hi)];
+                let mat = &cache.pair_mat[&mkey];
                 let mut u_next = vec![(0.0_f64, 0.0_f64); n_b];
-                if ga <= gb {
+                if ka.is_lower_side_of(&kb) {
                     // Forward layout: mat[ib * n_a + ia]
                     for ib in 0..n_b {
                         let row = ib * n_a;
@@ -798,6 +1011,11 @@ pub fn plate_ka_chain_subbands(
                             u_next[ib].0 += mr * xr - mi * xi;
                             u_next[ib].1 += mr * xi + mi * xr;
                         }
+                    }
+                }
+                if let (Some(key), Some(map)) = (prefix, &mut cache.prefixes) {
+                    if map.len() < 512 && n_b <= 1024 {
+                        map.insert(key, u_next.clone());
                     }
                 }
                 u = u_next;
@@ -1097,6 +1315,14 @@ pub fn simulate_dir_order_multi_ka_with(
     // Partition valid specular taps into finite-plate KA chains vs large-surface geometric taps.
     let t_ka0 = std::time::Instant::now();
     let mut cache = KaChainCache::new(ns, n_cap);
+    if order > 1 {
+        if order >= 3 { cache.prefixes = Some(HashMap::new()); }
+        for t in &is.taps {
+            if t.path.len() > 1 && t.path.iter().all(|&(i, _)| groups[i as usize].area <= 900.0) {
+                cache.plan_chain(mesh, groups, &t.path, src, rcv, c);
+            }
+        }
+    }
     let mut ka_items: Vec<(f64, [Vec<(f64, f64)>; N_BANDS])> = Vec::new();
     let mut n_geom = 0usize;
     let mut seen_ord1: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1214,6 +1440,57 @@ mod tests {
         m.mats = vec!["mdf".into(); 2];
         m.patches = vec![0, 1];
         m
+    }
+
+    /// Parallel vertical (`x = const`) square plates of half-extent `hw`, one `PlaneGroup` each.
+    fn parallel_plates(xs: &[f64], hw: f64) -> MeshData {
+        let mut m = MeshData::default();
+        for &x in xs {
+            let b = m.verts.len() as u32;
+            m.verts.extend_from_slice(&[
+                [x, -hw, -hw], [x, hw, -hw], [x, hw, hw], [x, -hw, hw],
+            ]);
+            m.faces.push([b, b + 1, b + 2]);
+            m.faces.push([b, b + 2, b + 3]);
+        }
+        m.mats = vec!["mdf".into(); m.faces.len()];
+        m.patches = (0..m.faces.len() as u32).collect();
+        m
+    }
+
+    /// Highest sub-band frequency a `ns = 5` cache evaluates for octave band `b`.
+    fn band_f_hi(b: usize) -> f64 {
+        CENTERS[b] * 2.0_f64.powf(0.4)
+    }
+
+    /// The per-position adaptive `(n1, n2)` that [`plate_ka_chain_subbands`] sizes for `chain`.
+    fn chain_pos_orders(
+        mesh: &MeshData, groups: &[PlaneGroup], chain: &[(u32, f64)],
+        src: [f64; 3], rcv: [f64; 3], f_hi: f64, c: f64,
+    ) -> Vec<(usize, usize)> {
+        let m = chain.len();
+        let mut centers = Vec::with_capacity(m);
+        let mut radii = Vec::with_capacity(m);
+        for &(gi, _) in chain {
+            let (ctr, hw1, hw2) = group_center_and_extents(mesh, &groups[gi as usize]).expect("plate bbox");
+            centers.push(ctr);
+            radii.push(hw1.max(hw2));
+        }
+        (0..m).map(|j| {
+            let (p_prev, r_prev) = if j == 0 { (src, 0.0) } else { (centers[j - 1], radii[j - 1]) };
+            let (p_next, r_next) = if j + 1 == m { (rcv, 0.0) } else { (centers[j + 1], radii[j + 1]) };
+            adaptive_gl_orders_uncapped(mesh, &groups[chain[j].0 as usize], f_hi, c, p_prev, r_prev, p_next, r_next)
+        }).collect()
+    }
+
+    /// Bit-level equality of two cascaded-KA fields (same inputs ⇒ same operations ⇒ same bits).
+    fn assert_fields_match(ctx: &str, got: &[Vec<(f64, f64)>; N_BANDS], want: &[Vec<(f64, f64)>; N_BANDS]) {
+        for b in 0..N_BANDS {
+            for (si, (g, w)) in got[b].iter().zip(want[b].iter()).enumerate() {
+                let rel = ((g.0 - w.0).hypot(g.1 - w.1)) / (w.0.hypot(w.1)).max(1e-30);
+                assert!(rel < 1e-12, "{ctx}: band {b} sub {si}: rel={rel:.3e} got={g:?} want={w:?}");
+            }
+        }
     }
 
     /// **无限面极限**：面积够大（覆盖几十个 Fresnel 区）时，`|Σ|` 必须回到镜像源的
@@ -1494,6 +1771,46 @@ mod tests {
     }
 
     #[test]
+    fn off_plate_overflow_uses_finite_aperture_only_in_affected_bands() {
+        let mesh = plate_mesh(1.0, 1.0, 0.0);
+        let gs = plane_groups(&mesh, 0.5, 1e-3);
+        let ab = Absorber::new(vec!["mdf".into()], vec![[0.0; N_BANDS]]);
+        let omni = rart_core::render::directivity::Directivity::omni();
+        let solve = |cap, x| {
+            let mut cache = KaChainCache::new(1, cap);
+            plate_ka_chain_subbands(&mesh, &gs, &[(0, 0.0)], [x, 0., 3.], [x, 0., 3.],
+                &ab, 343., &omni, [1., 0., 0.], &mut cache).unwrap()
+        };
+        let off = solve(24, 1.46);
+        let fine = solve(128, 1.46);
+        assert_eq!(off[0], fine[0]);
+        let amplitude = |p: (f64, f64)| p.0.hypot(p.1);
+        let ratio = amplitude(off[5][0]) / amplitude(fine[5][0]);
+        assert!((20.0 * ratio.log10()).abs() < 0.5, "ratio={ratio}");
+        assert!(amplitude(off[5][0]) < 0.5 / 6.0);
+        assert!((amplitude(solve(4, 0.0)[5][0]) - 1.0 / 6.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn cached_prefix_matches_fresh_fields_across_chain_lengths() {
+        let mesh = parallel_plates(&[0., 10.], 0.5);
+        let gs = plane_groups(&mesh, 0.5, 1e-3);
+        let ab = Absorber::new(vec!["mdf".into()], vec![[0.13; N_BANDS]]);
+        let omni = rart_core::render::directivity::Directivity::omni();
+        let solve = |n, cache: &mut KaChainCache| {
+            let path = [(0, 0.), (1, 0.), (0, 0.), (1, 0.)];
+            plate_ka_chain_subbands(&mesh, &gs, &path[..n], [3., 0.4, 0.], [7., 0., 0.],
+                &ab, 343., &omni, [1., 0., 0.], cache).unwrap()
+        };
+        let mut cache = KaChainCache::new(2, 16);
+        cache.prefixes = Some(HashMap::new());
+        for n in [2, 3, 4, 3] {
+            assert_eq!(solve(n, &mut cache), solve(n, &mut KaChainCache::new(2, 16)));
+        }
+        assert!(!cache.prefixes.unwrap().is_empty());
+    }
+
+    #[test]
     fn multi_order_ka_matches_single_order_ka_for_m1() {
         let m = plate_mesh(1.0, 1.0, 0.0);
         let gs = plane_groups(&m, 0.5, 1e-3);
@@ -1584,5 +1901,271 @@ mod tests {
         let db1k = rel_db(3);
         assert!(db125 < -28.0, "RS3 BA 125 Hz should show strong LF rolloff, got {db125:.2} dB");
         assert!(db1k > -10.0 && db1k < -6.5, "RS3 BA 1 kHz should show +7 dB Poisson peak (~ -8 dB rel dir), got {db1k:.2} dB");
+    }
+
+    #[test]
+    fn phase_reuse_preserves_distinct_distances_and_dense_fallback() {
+        let near = f64::from_bits(1.0f64.to_bits() + 1);
+        let mut repeated = [1.0, near, 0.0, 1.0].repeat(256);
+        let original = repeated.clone();
+        let indices = index_equal_distances(&mut repeated);
+        assert_eq!(repeated.len(), 3);
+        assert_eq!(indices.iter().map(|&i| repeated[i]).collect::<Vec<_>>(), original);
+
+        let mut dense: Vec<_> = (0..2048).map(|i| i as f64).collect();
+        let original = dense.clone();
+        assert!(index_equal_distances(&mut dense).is_empty());
+        assert_eq!(dense, original);
+    }
+
+    /// Cache keys must carry the **adaptive orders**: the same `(band, group)` sampled at `4x5`
+    /// and at `9x7` are two different samplings, and their pair tables must not be shared.
+    #[test]
+    fn ka_cache_keys_include_adaptive_sampling_orders() {
+        let mesh = parallel_plates(&[0.0, 1.2], 0.5);
+        let gs = plane_groups(&mesh, 0.5, 1e-3);
+        assert_eq!(gs.len(), 2);
+        let mut cache = KaChainCache::new(5, 32);
+        let a45 = PlateSampleKey::new(2, 0, 4, 5);
+        let a97 = PlateSampleKey::new(2, 0, 9, 7);
+        let b63 = PlateSampleKey::new(2, 1, 6, 3);
+        assert_eq!(cache.ensure_plate(&mesh, &gs, a45), 4 * 5);
+        assert_eq!(cache.ensure_plate(&mesh, &gs, a97), 9 * 7);
+        assert_eq!(cache.ensure_plate(&mesh, &gs, b63), 6 * 3);
+        assert_eq!(cache.plates.len(), 3, "each (band, group, n1, n2) must be a separate entry");
+        // Reuse of an existing key must not resample.
+        assert_eq!(cache.ensure_plate(&mesh, &gs, a45), 4 * 5);
+        assert_eq!(cache.plates.len(), 3);
+        // Same (band, group) at different orders must not alias: each equals a fresh sampling.
+        assert_eq!(cache.plates[&a45], sample_points_gl(&mesh, &gs[0], 4, 5));
+        assert_eq!(cache.plates[&a97], sample_points_gl(&mesh, &gs[0], 9, 7));
+        assert_ne!(cache.plates[&a45].len(), cache.plates[&a97].len());
+
+        // Pair tables follow the per-side samplings (layout `[i_hi * n_lo + i_lo]`).
+        let (lo45, hi45) = ordered_pair_sides(a45, b63);
+        let (lo97, hi97) = ordered_pair_sides(a97, b63);
+        let k45 = PairMatKey { band: 2, sub: 0, lo: lo45, hi: hi45 };
+        let k97 = PairMatKey { band: 2, sub: 0, lo: lo97, hi: hi97 };
+        cache.ensure_pair_mat(&gs, k45, 1000.0, 343.0);
+        cache.ensure_pair_mat(&gs, k97, 1000.0, 343.0);
+        assert_eq!(cache.n_pairs_built, 2,
+            "different samplings of the same plate need separate pair tables (no chain-order dependence)");
+        assert_eq!(cache.pair_mat[&k45].len(), 6 * 3 * 4 * 5);
+        assert_eq!(cache.pair_mat[&k97].len(), 6 * 3 * 9 * 7);
+        assert_ne!(cache.pair_mat[&k45], cache.pair_mat[&k97]);
+        // Same sampling again (and in swapped side order) reuses the very same table.
+        let before = cache.pair_mat[&k45].clone();
+        cache.ensure_pair_mat(&gs, PairMatKey { band: 2, sub: 0, lo: hi45, hi: lo45 }, 1000.0, 343.0);
+        assert_eq!(cache.n_pairs_built, 2);
+        assert_eq!(cache.pair_mat[&k45], before);
+    }
+
+    /// Two chains through the same first plate, whose adaptive orders legitimately differ (close
+    /// next plate vs far one). A shared cache must reproduce the fresh-cache result **in both
+    /// evaluation orders**; the old `(band, group)` key let the first chain size the second one.
+    #[test]
+    fn ka_chain_results_are_independent_of_chain_order() {
+        let mesh = parallel_plates(&[0.0, 0.6, 6.0], 0.4);
+        let gs = plane_groups(&mesh, 0.5, 1e-3);
+        assert_eq!(gs.len(), 3);
+        let gi_at = |x: f64| -> u32 {
+            gs.iter().position(|g| (g.offset - x).abs() < 1e-9)
+                .unwrap_or_else(|| panic!("no plate at x={x}")) as u32
+        };
+        let (ga, gb, gc) = (gi_at(0.0), gi_at(0.6), gi_at(6.0));
+        let ab = Absorber::new(vec!["mdf".into()], vec![[0.02; N_BANDS]]);
+        let omni = rart_core::render::directivity::Directivity::omni();
+        let (src, rcv) = ([2.0, 0.0, 0.0], [3.0, 0.0, 0.0]);
+        let chain_ab = [(ga, 0.0), (gb, 0.0)];
+        let chain_ac = [(ga, 0.0), (gc, 0.0)];
+
+        // Premise: plate A needs different orders through the close plate B and the far plate C.
+        let o_ab = chain_pos_orders(&mesh, &gs, &chain_ab, src, rcv, band_f_hi(5), 343.0);
+        let o_ac = chain_pos_orders(&mesh, &gs, &chain_ac, src, rcv, band_f_hi(5), 343.0);
+        assert_ne!(o_ab[0], o_ac[0],
+            "test premise: plate A must need different orders (close {:?} vs far {:?})", o_ab[0], o_ac[0]);
+        let n_cap = 48;
+        for o in o_ab.iter().chain(o_ac.iter()) {
+            assert!(o.0 < n_cap && o.1 < n_cap, "premise: {o:?} must stay in the quadrature regime (< {n_cap})");
+        }
+
+        let mut forward = KaChainCache::new(5, n_cap);
+        let mut reverse = KaChainCache::new(5, n_cap);
+        for chain in [&chain_ab, &chain_ac] {
+            forward.plan_chain(&mesh, &gs, chain, src, rcv, 343.0);
+        }
+        for chain in [&chain_ac, &chain_ab] {
+            reverse.plan_chain(&mesh, &gs, chain, src, rcv, 343.0);
+        }
+        assert_eq!(forward.shared_orders, reverse.shared_orders);
+        assert_eq!(forward.shared_orders[&(5, ga as usize)],
+            (o_ab[0].0.max(o_ac[0].0), o_ab[0].1.max(o_ac[0].1)));
+
+        // Reference: one fresh cache per chain.
+        let mut c_ab = KaChainCache::new(5, n_cap);
+        let mut c_ac = KaChainCache::new(5, n_cap);
+        let ref_ab = plate_ka_chain_subbands(&mesh, &gs, &chain_ab, src, rcv, &ab, 343.0, &omni, [1., 0., 0.], &mut c_ab).unwrap();
+        let ref_ac = plate_ka_chain_subbands(&mesh, &gs, &chain_ac, src, rcv, &ab, 343.0, &omni, [1., 0., 0.], &mut c_ac).unwrap();
+
+        // Shared cache, AB first.
+        let mut shared = KaChainCache::new(5, n_cap);
+        let ab_first = plate_ka_chain_subbands(&mesh, &gs, &chain_ab, src, rcv, &ab, 343.0, &omni, [1., 0., 0.], &mut shared).unwrap();
+        let ac_second = plate_ka_chain_subbands(&mesh, &gs, &chain_ac, src, rcv, &ab, 343.0, &omni, [1., 0., 0.], &mut shared).unwrap();
+        assert!(shared.n_pairs_built > 0, "must exercise the cascaded quadrature (not the separable / GO path)");
+        assert_fields_match("shared AB->AC, AB", &ab_first, &ref_ab);
+        assert_fields_match("shared AB->AC, AC", &ac_second, &ref_ac);
+
+        // Shared cache, AC first (the order that used to alias A onto the coarse far-chain grid).
+        let mut shared_rev = KaChainCache::new(5, n_cap);
+        let ac_first = plate_ka_chain_subbands(&mesh, &gs, &chain_ac, src, rcv, &ab, 343.0, &omni, [1., 0., 0.], &mut shared_rev).unwrap();
+        let ab_second = plate_ka_chain_subbands(&mesh, &gs, &chain_ab, src, rcv, &ab, 343.0, &omni, [1., 0., 0.], &mut shared_rev).unwrap();
+        assert_fields_match("shared AC->AB, AC", &ac_first, &ref_ac);
+        assert_fields_match("shared AC->AB, AB", &ab_second, &ref_ab);
+    }
+
+    /// `A → B → A` revisits the *same* plate at two positions with different neighbours, hence
+    /// different adaptive orders: one sampling per position must be cached, not one per group.
+    #[test]
+    fn repeated_plate_in_one_chain_gets_one_sampling_per_position() {
+        let mesh = parallel_plates(&[0.0, 0.6], 0.4);
+        let gs = plane_groups(&mesh, 0.5, 1e-3);
+        assert_eq!(gs.len(), 2);
+        let gi_at = |x: f64| -> u32 {
+            gs.iter().position(|g| (g.offset - x).abs() < 1e-9)
+                .unwrap_or_else(|| panic!("no plate at x={x}")) as u32
+        };
+        let (ga, gb) = (gi_at(0.0), gi_at(0.6));
+        let chain = [(ga, 0.0), (gb, 0.0), (ga, 0.0)];
+        let (src, rcv) = ([0.35, 0.0, 0.0], [40.0, 0.0, 0.0]);
+        let ab = Absorber::new(vec!["mdf".into()], vec![[0.02; N_BANDS]]);
+        let omni = rart_core::render::directivity::Directivity::omni();
+
+        let orders = chain_pos_orders(&mesh, &gs, &chain, src, rcv, band_f_hi(5), 343.0);
+        assert_ne!(orders[0], orders[2],
+            "test premise: A next to the close plate B and A facing the far receiver must need different orders ({:?} vs {:?})",
+            orders[0], orders[2]);
+        let n_cap = 48;
+        for o in &orders {
+            assert!(o.0 < n_cap && o.1 < n_cap, "premise: {o:?} must stay in the quadrature regime (< {n_cap})");
+        }
+
+        let mut cache = KaChainCache::new(5, n_cap);
+        let field = plate_ka_chain_subbands(&mesh, &gs, &chain, src, rcv, &ab, 343.0, &omni, [1., 0., 0.], &mut cache).unwrap();
+        assert!(cache.n_pairs_built > 0, "must exercise the cascaded quadrature");
+
+        // The revisited group must be cached twice, once per position's adaptive orders.
+        let mut got: Vec<(usize, usize)> = cache.plates.keys()
+            .filter(|k| k.band == 5 && k.group == ga as usize)
+            .map(|k| (k.n1, k.n2))
+            .collect();
+        got.sort_unstable();
+        let mut want = vec![orders[0], orders[2]];
+        want.sort_unstable();
+        assert_eq!(got, want, "group A sits at two chain positions and needs two samplings");
+
+        let amp5 = (field[5].iter().map(|(re, im)| re * re + im * im).sum::<f64>() / 5.0).sqrt();
+        assert!(amp5.is_finite() && amp5 > 0.0, "band 5 amplitude {amp5}");
+    }
+
+    /// The GO (geometric-optics) fallback must radiate along the **real first hop** of the chain,
+    /// not towards plate 0's centroid. A directional source whose gain differs by ~20 dB between
+    /// the two candidate directions makes the wrong launch direction unmissable.
+    #[test]
+    fn go_fallback_uses_real_first_hop_launch_direction() {
+        let c = 343.0;
+        let mesh = parallel_plates(&[0.0, 6.0], 5.0);
+        let gs = plane_groups(&mesh, 0.5, 1e-3);
+        assert_eq!(gs.len(), 2);
+        let ga = gs.iter().position(|g| g.offset.abs() < 1e-9).unwrap() as u32;
+        let gb = gs.iter().position(|g| (g.offset - 6.0).abs() < 1e-9).unwrap() as u32;
+        let (src, rcv) = ([2.0, 0.8, 0.3], [4.0, -0.5, 0.2]);
+        let ab = Absorber::new(vec!["mdf".into()], vec![[0.02; N_BANDS]]);
+        let chain = [(ga, 0.0), (gb, 0.0)];
+
+        // Independent geometry: unfold the receiver across B (x = 6) then A (x = 0) and intersect
+        // the straight source → image path with the first plate (x = 0).
+        let img = [12.0 - rcv[0], rcv[1], rcv[2]];
+        let img = [-img[0], img[1], img[2]];
+        let t = (0.0 - src[0]) / (img[0] - src[0]);
+        assert!(t > 0.0 && t < 1.0, "unfolded first hop must lie between src and image (t={t})");
+        let hit = [
+            src[0] + t * (img[0] - src[0]),
+            src[1] + t * (img[1] - src[1]),
+            src[2] + t * (img[2] - src[2]),
+        ];
+        let v = sub(hit, src);
+        let l = norm(v);
+        let first_hop = [v[0] / l, v[1] / l, v[2] / l];
+        // The old rule: towards plate A's centroid (the origin here).
+        let w = sub([0.0, 0.0, 0.0], src);
+        let lw = norm(w);
+        let centroid_dir = [w[0] / lw, w[1] / lw, w[2] / lw];
+        assert!(dot(first_hop, centroid_dir) < 0.99,
+            "premise: first hop and centroid must differ (cos={})", dot(first_hop, centroid_dir));
+
+        // Directional source: narrow on-axis lobe (`az = 0`), −20 dB everywhere else.
+        let mut dir = rart_core::render::directivity::Directivity::omni();
+        dir.source = "test-lobe".into();
+        dir.az_deg = vec![-180.0, -10.0, 0.0, 10.0, 180.0];
+        dir.el_deg = vec![-90.0, 90.0];
+        dir.gains = vec![vec![vec![0.1_f64; N_BANDS]; 5]; 2];
+        for el_row in dir.gains.iter_mut() {
+            for b in 0..N_BANDS { el_row[2][b] = 1.0; }
+        }
+        // Premise: the lobe must actually discriminate the two candidate directions.
+        let (g_first, _) = dir.gain_complex_at_freq(first_hop, first_hop, 3, CENTERS[3]);
+        let (g_centroid, _) = dir.gain_complex_at_freq(centroid_dir, first_hop, 3, CENTERS[3]);
+        assert!((g_first - 1.0).abs() < 1e-12, "aim maps the first hop to az = 0 (gain {g_first})");
+        assert!((g_centroid - g_first).abs() > 0.5,
+            "premise: centroid gain {g_centroid} must differ from lobe gain {g_first}");
+
+        // Geometric-optics mirror path (image of the source through A then B).
+        let img_src = {
+            let mut p = src;
+            for &(gi_u, _) in chain.iter() {
+                let g = &gs[gi_u as usize];
+                let d = dot(g.normal, p) - g.offset;
+                p = [p[0] - 2.0 * d * g.normal[0], p[1] - 2.0 * d * g.normal[1], p[2] - 2.0 * d * g.normal[2]];
+            }
+            p
+        };
+        let d_tot = norm(sub(rcv, img_src));
+        let refl = |b: usize| -> f64 {
+            let alpha = ab.alpha_banded(Some(0), b, 0.0).clamp(0.0, 1.0);
+            let scat = ab.scatter_band(Some(0), b).clamp(0.0, 1.0);
+            ((1.0 - alpha) * (1.0 - scat)).max(0.0).sqrt()
+        };
+
+        let n_cap = 24;
+        let mut cache = KaChainCache::new(5, n_cap);
+        let field = plate_ka_chain_subbands(&mesh, &gs, &chain, src, rcv, &ab, c, &dir, first_hop, &mut cache).unwrap();
+
+        let (mut n_go, mut n_other) = (0, 0);
+        for b in 0..N_BANDS {
+            let orders = chain_pos_orders(&mesh, &gs, &chain, src, rcv, band_f_hi(b), c);
+            if !orders.iter().any(|&(n1, n2)| n1 > n_cap || n2 > n_cap) {
+                n_other += 1;
+                continue;
+            }
+            n_go += 1;
+            let amp_base = refl(b) * refl(b) / d_tot;
+            for si in 0..5 {
+                let f = CENTERS[b] * 2.0_f64.powf((si as f64 + 0.5) / 5.0 - 0.5);
+                let (dr, di) = dir.gain_complex_at_freq(first_hop, first_hop, b, f);
+                let (sin, cos) = (2.0 * PI * f * d_tot / c).sin_cos();
+                let (er, ei) = (amp_base * cos, -amp_base * sin);
+                let want = (er * dr - ei * di, er * di + ei * dr);
+                let (gr, gi_) = field[b][si];
+                let rel = (gr - want.0).hypot(gi_ - want.1) / want.0.hypot(want.1).max(1e-30);
+                assert!(rel < 1e-6,
+                    "band {b} sub {si}: GO fallback must launch along the real first hop (rel={rel:.3e})");
+                // The old centroid rule must not reproduce it (regression teeth).
+                let (cdr, cdi) = dir.gain_complex_at_freq(centroid_dir, first_hop, b, f);
+                let wrong = (er * cdr - ei * cdi, er * cdi + ei * cdr);
+                let diff = (gr - wrong.0).hypot(gi_ - wrong.1) / gr.hypot(gi_).max(1e-30);
+                assert!(diff > 0.5, "band {b} sub {si}: centroid-launched field must differ visibly ({diff:.3})");
+            }
+        }
+        assert!(n_go >= 4, "premise: at least 4 bands must take the GO fallback ({n_go} did, {n_other} quadrature)");
     }
 }

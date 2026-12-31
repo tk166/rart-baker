@@ -987,6 +987,18 @@ pub fn simulate_dir_diff_general_with(
     fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
     max_k: u8, min_excess: f64, lit_ok: bool,
 ) -> OmniIr {
+    simulate_dir_diff_general_with_at_speed(
+        mesh, accel, absorber, src, rcv, fs, duration_s, dir, aim, max_k, min_excess, lit_ok, 343.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_dir_diff_general_with_at_speed(
+    mesh: &MeshData, accel: &SceneAccel<'_>, absorber: &Absorber, src: [f64; 3], rcv: [f64; 3],
+    fs: f64, duration_s: f64, dir: &Directivity, aim: [f64; 3],
+    max_k: u8, min_excess: f64, lit_ok: bool,
+    speed: f64,
+) -> OmniIr {
     let n_lobes: usize = std::env::var("OMNI_LOBES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let dbg_omni = std::env::var("OMNI_DEBUG").is_ok();
     let dbg_omni2 = std::env::var("OMNI_DEBUG2").is_ok();
@@ -1014,7 +1026,7 @@ pub fn simulate_dir_diff_general_with(
     };
     rep.note("prepared", "ready");
     let tol = 1e-3;
-    let max_len = duration_s * 343.0;
+    let max_len = duration_s * speed;
     let mut arrivals: Vec<Arrival> = Vec::new();
     let zero = [0.0f64; N_BANDS];
 
@@ -1024,7 +1036,7 @@ pub fn simulate_dir_diff_general_with(
     if !occ.blocked_ray(src, unit(d0), 1e-9, r0 - tol, None) {
         let gc = dir.gain_complex(unit(d0), aim);
         arrivals.push(Arrival {
-            d: r0 / 343.0,
+            d: r0 / speed,
             amp: std::array::from_fn(|b| gc[b].0.hypot(gc[b].1) / r0.max(1e-6)),
             ph: std::array::from_fn(|b| gc[b].1.atan2(gc[b].0)),
             coherent: true,
@@ -1032,7 +1044,7 @@ pub fn simulate_dir_diff_general_with(
     }
 
     // ── 纯镜面反射（一阶）：**有限面 Fresnel 修正**（见 reflective_taps）
-    let pure = reflective_taps(mesh, groups, occ, src, rcv, duration_s, tol, true, &[], 343.0);
+    let pure = reflective_taps(mesh, groups, occ, src, rcv, duration_s, tol, true, &[], speed);
     let mut n_early = pure.len();
     for (t, fz) in &pure {
         let spec = absorber.specular_path(&t.path, groups);
@@ -1151,7 +1163,7 @@ pub fn simulate_dir_diff_general_with(
                 let mut amp = [0.0f64; N_BANDS];
                 let mut ph = [0.0f64; N_BANDS];
                 for b in 0..N_BANDS {
-                    let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
+                    let k = 2.0 * std::f64::consts::PI * CENTERS[b] / speed;
                     let (re, im) = geo.diffracted_over_free(k);
                     let mag = (re * re + im * im).sqrt();
                     let g_mag = gc_emit[b].0.hypot(gc_emit[b].1);
@@ -1167,11 +1179,11 @@ pub fn simulate_dir_diff_general_with(
                         (d / (norm(a) * norm(b)).max(1e-12)).clamp(-1.0, 1.0).acos().to_degrees()
                     };
                     eprintln!("  [D] t={:7.3} ms sg={:?} rg={:?} L={:.4} n={:.2} φs={:6.2} φr={:6.2} deg(seg)=S{:.1}/R{:.1}",
-                              pth.length/343.0*1e3, sg, rg, pth.length, pth.wedge_n,
+                              pth.length/speed*1e3, sg, rg, pth.length, pth.wedge_n,
                               pth.phi_s.to_degrees(), pth.phi_r.to_degrees(),
                               ang(p0, p1), ang(p1, sub(pth.point, [rcv[0], rcv[1], rcv[2]])));
                 }
-                arrivals.push(Arrival { d: pth.length / 343.0, amp, ph, coherent: true });
+                arrivals.push(Arrival { d: pth.length / speed, amp, ph, coherent: true });
                 n_diff += 1;
             }
             // 进度：单调递增的组合计数（`done/total` 由 Reporter 换算成百分比与 ETA）
@@ -1273,7 +1285,7 @@ pub fn simulate_dir_diff_general_with(
                     g.weight = 0.5;
                 }
                 // 网格步长：`[实测]` 薄屏要求 dz ≲ d0（EVAL15 §10.3）⇒ 取二者更细
-                let dz = rart_core::render::double_diffraction::grid_step(CENTERS[N_BANDS - 1])
+                let dz = (speed / (8.5 * CENTERS[N_BANDS - 1]))
                     .min(p.d0.max(1e-4) / 4.0);
                 let gc_emit = dir.gain_complex(launch_direction(sub(q1, si), sg, &groups), aim);
                 let mut g_emit: [f64; N_BANDS] = std::array::from_fn(|b| gc_emit[b].0.hypot(gc_emit[b].1));
@@ -1293,14 +1305,14 @@ pub fn simulate_dir_diff_general_with(
                 }
                 let mut amp = [0.0f64; N_BANDS];
                 let mut ph = [0.0f64; N_BANDS];
-                let k0 = std::f64::consts::TAU * CENTERS[0] / 343.0;
+                let k0 = std::f64::consts::TAU * CENTERS[0] / speed;
                 let fields = g.integrate_octaves::<N_BANDS>(k0, p.z1, p.z2, dz);
                 for (b, (re, im)) in fields.into_iter().enumerate() {
                     amp[b] = (re * re + im * im).sqrt() * g_emit[b];
                     ph[b] = im.atan2(re) + g_ph[b];
                 }
                 let len = norm(sub(q1, si)) + norm(sub(q2, q1)) + norm(sub(ri, q2));
-                let delay = len / 343.0;
+                let delay = len / speed;
                 for b in 0..N_BANDS {
                     ph[b] = residual_phase(ph[b], CENTERS[b], delay);
                 }
@@ -1326,7 +1338,7 @@ pub fn simulate_dir_diff_general_with(
             let mut amp = [0.0f64; N_BANDS];
             let mut ph = [0.0f64; N_BANDS];
             for b in 0..N_BANDS {
-                let k = 2.0 * std::f64::consts::PI * CENTERS[b] / 343.0;
+                let k = 2.0 * std::f64::consts::PI * CENTERS[b] / speed;
                 // 两个复系数相乘，再施加几何扩散。
                 // s₁ = |src−q1|, s₂ = |q1−q2|, s₃ = |q2−rcv|
                 let s1 = norm(sub(q1, src));
@@ -1346,7 +1358,7 @@ pub fn simulate_dir_diff_general_with(
                 amp[b] = spread * re.hypot(im) * g_emit[b];
                 ph[b] = im.atan2(re);
             }
-            arrivals.push(Arrival { d: total_len / 343.0, amp, ph, coherent: true });
+            arrivals.push(Arrival { d: total_len / speed, amp, ph, coherent: true });
             nd += 1;
         }
         n_diff += nd;
@@ -1377,7 +1389,7 @@ let n = (duration_s * fs) as usize;
     }
     rep.finish();
     n_early += 0;
-    OmniIr { fs, bands, n_early, direct_s: r0 / 343.0, n_diffr: n_diff, nodes: 0, truncated: false }
+    OmniIr { fs, bands, n_early, direct_s: r0 / speed, n_diffr: n_diff, nodes: 0, truncated: false }
 }
 
 fn splat(bands: &mut [Vec<f64>], fs: f64, t_s: f64, gain: [f64; N_BANDS], n: usize) {
@@ -1562,6 +1574,18 @@ pub fn simulate_transmission(
     src: [f64; 3], rcv: [f64; 3], fs: f64, duration_s: f64,
     dir: &Directivity, aim: [f64; 3],
 ) -> (OmniIr, usize) {
+    simulate_transmission_at_speed(
+        mesh, _absorber, tl_per_mat, src, rcv, fs, duration_s, dir, aim, 343.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_transmission_at_speed(
+    mesh: &MeshData, _absorber: &Absorber, tl_per_mat: &std::collections::BTreeMap<String, Vec<f64>>,
+    src: [f64; 3], rcv: [f64; 3], fs: f64, duration_s: f64,
+    dir: &Directivity, aim: [f64; 3],
+    speed: f64,
+) -> (OmniIr, usize) {
     let occ = Occluder::new(mesh);
     let comp = edges::triangle_components(mesh);
     let n = (duration_s * fs) as usize;
@@ -1582,8 +1606,8 @@ pub fn simulate_transmission(
         let Some(tl_db) = tl_per_mat.get(&mat) else { continue };   // ⛔ 没声明 ⇒ 不透
         if tl_db.len() != N_BANDS { continue }
         // TL(dB) → 能量 τ → 振幅，再配上质量定律的相位
-        let ms = rart_core::room::transmission::fit_mass_from_tl(tl_db, 343.0).unwrap_or(0.0);
-        let t_c = rart_core::room::transmission::transmission_coeff(ms, 343.0);
+        let ms = rart_core::room::transmission::fit_mass_from_tl(tl_db, speed).unwrap_or(0.0);
+        let t_c = rart_core::room::transmission::transmission_coeff(ms, speed);
         let g = dir.gain(unit(d0), aim);
         if ms <= 0.0 { continue }
         let mut amp = [0.0f64; N_BANDS];
@@ -1605,7 +1629,7 @@ pub fn simulate_transmission(
         let _ = &ph;
         for b in 0..N_BANDS {
             let re = amp[b];
-            let i0 = (r / 343.0) * fs;
+            let i0 = (r / speed) * fs;
             let i = i0.floor() as isize;
             let f = i0 - i as f64;
             for (o, w) in [(0isize, 1.0 - f), (1, f)] {
@@ -1619,7 +1643,7 @@ pub fn simulate_transmission(
                       tl_db.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join("/"));
         }
     }
-    (OmniIr { fs, bands, n_early: 0, direct_s: r / 343.0, n_diffr: 0, nodes: 0, truncated: false }, n_tx)
+    (OmniIr { fs, bands, n_early: 0, direct_s: r / speed, n_diffr: 0, nodes: 0, truncated: false }, n_tx)
 }
 
 #[cfg(test)]

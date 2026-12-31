@@ -252,6 +252,15 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] 
 fn norm3(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }
 fn unit3(a: [f64; 3]) -> [f64; 3] { let n = norm3(a).max(1e-12); [a[0] / n, a[1] / n, a[2] / n] }
 
+// Preserve the ground-image path on small scenes. Large rooms have quadratic
+// image-pair growth before edge enumeration even starts.
+fn reflection_depth(groups: usize, requested: Option<u8>) -> u8 {
+    if groups > 32 && requested.unwrap_or(0) > 0 {
+        eprintln!("Warning: diffraction with reflected paths can be very slow for {groups} plane groups");
+    }
+    requested.unwrap_or(u8::from(groups <= 32))
+}
+
 /// `rart-eval sim-rs <mesh.obj> --materials <csv> --src x,y,z --rcv x,y,z -o out.wav`
 fn cmd_sim_rs(args: &[String]) -> i32 {
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).map(String::as_str));
@@ -313,9 +322,8 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
             eprintln!("--sound-speed requires a finite positive speed in m/s");
             return 2;
         };
-        if patch_self.is_some() || diff_img.is_some() || min_excess.is_some()
-            || !tl_tab.is_empty() || args.iter().any(|a| a == "--room-tail") {
-            eprintln!("--sound-speed supports mirror, Fresnel and plate KA paths only");
+        if patch_self.is_some() || args.iter().any(|a| a == "--room-tail") {
+            eprintln!("--sound-speed is unsupported with --diff-patch-self or --room-tail");
             return 2;
         }
         speed
@@ -345,17 +353,32 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
         eprintln!("⚠️ --ka-inside：该路径**未验证**（判据未过，见 EVAL08 §1.4）。\
                    结果不得用于对外结论；已在 sidecar 记录本开关。");
     }
-    let diff_refl: u8 = get("--diff-refl").and_then(|v| v.parse().ok()).unwrap_or(1);
-    let unified_k: Option<(u8, f64, bool)> = if let Some(k) = diff_img {
-        Some((k, 0.001, diff_lit))
+    let node_budget = match get("--node-budget") {
+        None if args.iter().any(|a| a == "--node-budget") => { eprintln!("Missing node budget"); return 2; }
+        None => 200_000,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => { eprintln!("--node-budget requires a positive integer"); return 2; }
+        }
+    };
+    let requested = match get("--diff-refl").map(str::parse::<u8>).transpose() {
+        Ok(v) => v,
+        Err(_) => { eprintln!("Invalid --diff-refl"); return 2; }
+    };
+    let mut diff_refl = 0;
+    let unified_k = if let Some(k) = diff_img {
+        Some((Some(k), 0.001, diff_lit))
     } else {
-        min_excess.map(|mx| (diff_refl, mx, diff_lit))
+        min_excess.map(|mx| (requested, mx, diff_lit))
     };
     let mut ir = if let Some((k, mx, lit)) = unified_k {
-        rart_baker::omni::simulate_dir_diff_general(&m, &ab, src, rcv, fs, dur, &dir, aim, k, mx, lit)
+        let accel = rart_baker::omni::SceneAccel::new(&m, true);
+        diff_refl = reflection_depth(accel.groups.len(), k);
+        rart_baker::omni::simulate_dir_diff_general_with_at_speed(
+            &m, &accel, &ab, src, rcv, fs, dur, &dir, aim, diff_refl, mx, lit, c)
     } else if plate_ka_multi {
         let (out, st) = rart_baker::plate_ka::simulate_dir_order_multi_ka(
-            &m, &ab, src, rcv, fs, dur, &dir, aim, order, 0, c, plate_ka);
+            &m, &ab, src, rcv, fs, dur, &dir, aim, order, node_budget, c, plate_ka);
         println!("多阶 Kirchhoff 级联：{} 条有限板链（{} 到达组，缓存 {} 对板矩阵，纯 KA {:.2} ms），几何回退 {} 条",
                  st.n_ka_chains, st.n_clusters, st.n_pairs_cached, st.ka_ms, st.n_geom_taps);
         out
@@ -384,7 +407,7 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
             }
         }
         let mut out = rart_baker::omni::simulate_dir_order_at_speed(
-            &m, &ab, src, rcv, fs, dur, &dir, aim, order, 0,
+            &m, &ab, src, rcv, fs, dur, &dir, aim, order, node_budget,
             skip.is_empty(), &skip, c);
         if !skip.is_empty() {
             let groups = rart_core::geom::early::plane_groups(&m, 0.5, 1e-3);
@@ -434,7 +457,7 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     }
     let mut n_tx = 0usize;
     if !tl_tab.is_empty() {
-        let (tx, n_tx_) = rart_baker::omni::simulate_transmission(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim);
+        let (tx, n_tx_) = rart_baker::omni::simulate_transmission_at_speed(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim, c);
         n_tx = n_tx_;
         if n_tx > 0 {
             for (b, ch) in tx.bands.iter().enumerate() {
@@ -448,6 +471,11 @@ fn cmd_sim_rs(args: &[String]) -> i32 {
     let meta = run_meta().write_sidecar(Path::new(out), &[
         ("command", "sim-rs".into()),
         ("sound_speed_m_s", format!("{c}")),
+        ("diff_refl", diff_refl.to_string()),
+        ("node_budget", node_budget.to_string()),
+        ("nodes", ir.nodes.to_string()),
+        ("truncated", ir.truncated.to_string()),
+        ("plate_ka_multi", plate_ka_multi.to_string()),
         ("source_directivity", get("--directivity").unwrap_or("omni").into()),
         ("ka_inside", ka_inside.to_string()),
         ("omni_double", std::env::var("OMNI_DOUBLE").unwrap_or_default()),
@@ -489,14 +517,39 @@ fn cmd_sim_rs_batch(args: &[String]) -> i32 {
     };
     let fs = cfg["fs"].as_f64().unwrap_or(44100.0);
     let dur = cfg["duration"].as_f64().unwrap_or(0.05);
-    let order = cfg["order"].as_u64().unwrap_or(1) as u8;
+    let order = match cfg.get("order") {
+        None => 1,
+        Some(v) => match v.as_u64().and_then(|n| u8::try_from(n).ok()) {
+            Some(n) => n,
+            None => { eprintln!("Invalid order"); return 2; }
+        }
+    };
     let min_excess = cfg["diffraction"].as_f64();
     let diff_lit = cfg["diff_lit"].as_bool().unwrap_or(false);
-    let diff_refl = cfg["diff_refl"].as_u64().unwrap_or(1) as u8;
+    let requested = match cfg.get("diff_refl") {
+        None => None,
+        Some(v) => match v.as_u64().and_then(|n| u8::try_from(n).ok()) {
+            Some(k) => Some(k),
+            None => { eprintln!("Invalid diff_refl"); return 2; }
+        }
+    };
+    let node_budget = match cfg.get("node_budget") {
+        None => 200_000,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n > 0 => n,
+            _ => { eprintln!("node_budget requires a positive integer"); return 2; }
+        }
+    };
     let plate_ka = cfg["plate_ka"].as_f64();
     let ka_inside = cfg["ka_inside"].as_bool().unwrap_or(false);
     let plate_ka_multi = cfg["plate_ka_multi"].as_bool().unwrap_or(false);
-    let c = cfg["sound_speed"].as_f64().unwrap_or(343.0);
+    let c = match cfg.get("sound_speed") {
+        None => 343.0,
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && n > 0.0 => n,
+            _ => { eprintln!("sound_speed requires a finite positive speed in m/s"); return 2; }
+        }
+    };
     let air_iso: Option<(f64, f64, f64)> = cfg["air_iso"].as_array().and_then(|a| {
         if a.len() >= 2 {
             Some((a[0].as_f64()?, a[1].as_f64()?, a.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0)))
@@ -529,6 +582,8 @@ fn cmd_sim_rs_batch(args: &[String]) -> i32 {
     // Build shared mesh acceleration structures (plane_groups, BVH, and optionally edges/components)
     // ONCE per batch instead of per `(src, rcv)` job!
     let accel = rart_baker::omni::SceneAccel::new(&m, min_excess.is_some());
+    let diff_refl = if min_excess.is_some() { reflection_depth(accel.groups.len(), requested) } else { 0 };
+    let mut truncated_jobs = Vec::new();
     let load_ms = t_wall0.elapsed().as_secs_f64() * 1e3;
 
     let Some(jobs) = cfg["jobs"].as_array() else {
@@ -556,10 +611,10 @@ fn cmd_sim_rs_batch(args: &[String]) -> i32 {
         };
         let aim = parse_v3(&job["aim"]).unwrap_or([1.0, 0.0, 0.0]);
         let mut ir = if let Some(mx) = min_excess {
-            rart_baker::omni::simulate_dir_diff_general_with(&m, &accel, &ab, src, rcv, fs, dur, &dir, aim, diff_refl, mx, diff_lit)
+            rart_baker::omni::simulate_dir_diff_general_with_at_speed(&m, &accel, &ab, src, rcv, fs, dur, &dir, aim, diff_refl, mx, diff_lit, c)
         } else if plate_ka_multi {
             let (out_ir, _) = rart_baker::plate_ka::simulate_dir_order_multi_ka_with(
-                &m, &accel, &ab, src, rcv, fs, dur, &dir, aim, order, 0, c, plate_ka);
+                &m, &accel, &ab, src, rcv, fs, dur, &dir, aim, order, node_budget, c, plate_ka);
             out_ir
         } else {
             let mut skip: Vec<usize> = Vec::new();
@@ -584,7 +639,7 @@ fn cmd_sim_rs_batch(args: &[String]) -> i32 {
                 }
             }
             let mut out_ir = rart_baker::omni::simulate_dir_order_at_speed_with(
-                &m, &accel, &ab, src, rcv, fs, dur, &dir, aim, order, 0, skip.is_empty(), &skip, c);
+                &m, &accel, &ab, src, rcv, fs, dur, &dir, aim, order, node_budget, skip.is_empty(), &skip, c);
             if !skip.is_empty() {
                 for &gi in &skip {
                     if let Some(bands) = rart_baker::plate_ka::plate_ka_bands_dir(
@@ -597,12 +652,16 @@ fn cmd_sim_rs_batch(args: &[String]) -> i32 {
             }
             out_ir
         };
+        if ir.truncated {
+            truncated_jobs.push(idx);
+            eprintln!("Warning: job[{idx}] truncated after {} image nodes", ir.nodes);
+        }
         if let Some(ma) = air_m {
             rart_baker::omni::apply_air_at_speed(&mut ir, &ma, c);
         }
         let mut n_tx = 0usize;
         if !tl_tab.is_empty() {
-            let (tx, n_tx_) = rart_baker::omni::simulate_transmission(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim);
+            let (tx, n_tx_) = rart_baker::omni::simulate_transmission_at_speed(&m, &ab, &tl_tab, src, rcv, fs, dur, &dir, aim, c);
             n_tx = n_tx_;
             if n_tx > 0 {
                 for (b, ch) in tx.bands.iter().enumerate() {
@@ -623,6 +682,11 @@ fn cmd_sim_rs_batch(args: &[String]) -> i32 {
             let _ = run_meta().write_sidecar(Path::new(out), &[
                 ("command", "sim-rs-batch".into()),
                 ("sound_speed_m_s", format!("{c}")),
+                ("diff_refl", diff_refl.to_string()),
+                ("node_budget", node_budget.to_string()),
+                ("nodes", ir.nodes.to_string()),
+                ("truncated", ir.truncated.to_string()),
+                ("plate_ka_multi", plate_ka_multi.to_string()),
                 ("source_directivity", cfg["directivity"].as_str().unwrap_or("omni").into()),
                 ("ka_inside", ka_inside.to_string()),
                 ("omni_double", std::env::var("OMNI_DOUBLE").unwrap_or_default()),
@@ -647,6 +711,11 @@ fn cmd_sim_rs_batch(args: &[String]) -> i32 {
     let max_ms = job_times_ms.iter().copied().fold(0.0f64, f64::max);
     let summary = serde_json::json!({
         "n_jobs": job_times_ms.len(),
+        "truncated_jobs": truncated_jobs.len(),
+        "truncated_job_indices": truncated_jobs,
+        "diff_refl": diff_refl,
+        "node_budget": node_budget,
+        "sound_speed_m_s": c,
         "load_ms": (load_ms * 100.0).round() / 100.0,
         "sim_total_ms": (sim_total_ms * 100.0).round() / 100.0,
         "wall_total_ms": (wall_total_ms * 100.0).round() / 100.0,
@@ -883,4 +952,18 @@ fn print_against(stats: &[BandStat], path: &str) -> Result<(), String> {
         println!("（没有可对照的频带）");
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::reflection_depth;
+
+    #[test]
+    fn large_rooms_skip_reflected_diffraction_unless_requested() {
+        assert_eq!(reflection_depth(32, None), 1);
+        assert_eq!(reflection_depth(33, None), 0);
+        assert_eq!(reflection_depth(1500, Some(1)), 1);
+        assert_eq!(reflection_depth(4, Some(0)), 0);
+    }
 }

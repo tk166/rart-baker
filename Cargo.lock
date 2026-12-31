@@ -239,7 +239,7 @@ dependencies = [
 [[package]]
 name = "rart-core"
 version = "0.1.0"
-source = "git+https://github.com/tk166/rart-core.git?branch=main#c79b5c9052c209ec9e3734ffd1ed61238bd2399c"
+source = "git+https://github.com/tk166/rart-core.git?branch=main#a782a5d09fd2061cea79599dca1d31e522161586"
 dependencies = [
  "geo",
  "serde",
