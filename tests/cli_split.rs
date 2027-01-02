@@ -4,7 +4,7 @@
 use std::process::Command;
 
 const BAKER_CMDS: &[&str] = &[
-    "build", "art", "modart", "bake", "gate", "report", "stages",
+    "build", "preflight", "art", "modart", "bake", "gate", "report", "stages",
     "inspect", "repair", "dedupe", "cavity", "from-raves",
 ];
 
@@ -23,7 +23,7 @@ fn extract_listed_commands(help_out: &str) -> Vec<String> {
 }
 
 #[test]
-fn rart_baker_help_lists_only_12_production_commands() {
+fn rart_baker_help_lists_only_13_production_commands() {
     let out = Command::new(env!("CARGO_BIN_EXE_rart-baker"))
         .arg("--help")
         .output()
@@ -37,7 +37,7 @@ fn rart_baker_help_lists_only_12_production_commands() {
     for &c in EVAL_CMDS {
         assert!(!listed.iter().any(|x| x == c), "rart-baker --help must NOT list eval cmd `{c}`");
     }
-    assert_eq!(listed.len(), BAKER_CMDS.len(), "expected exactly 12 commands, got {listed:?}");
+    assert_eq!(listed.len(), BAKER_CMDS.len(), "expected exactly 13 commands, got {listed:?}");
 }
 
 #[cfg(feature = "eval")]

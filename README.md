@@ -1,5 +1,14 @@
 # rart-baker
 
+### ART sampling defaults
+
+`build` and `art` share the five-room website benchmark settings: interior surface
+samples, per-triangle coplanarity checks, intersect visibility, and diffuse
+fallback for empty specular columns. Sampling budgets, temperature and humidity
+remain input parameters. For historical comparisons, `art` accepts
+`--sampler raves --skip-coplanar per-patch --no-fill-empty-diffuse`.
+Explicit CLI and environment overrides apply to `art`; `build` uses the shared settings.
+
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 **RART Baker** is the offline room acoustics baking CLI and Rust library in the RART ecosystem. It transforms 3D architectural meshes (`.obj`) and frequency-dependent surface absorption/scattering tables (`.csv`) into validated, portable `.sabundle` v1.1 acoustic assets ready for real-time rendering in **[rart-spatial-renderer](https://github.com/tk166/rart-spatial-renderer)**.
@@ -8,17 +17,26 @@ Built on **[rart-core](https://github.com/tk166/rart-core)** (`room` + `metrics`
 
 ## What It Includes
 
-- **Production Baking CLI (`rart-baker`, 12 subcommands)**:
+  - **Production Baking CLI (`rart-baker`, 13 subcommands)**:
   - `build` — typed end-to-end in-memory pipeline: preflight → ART → MoD-ART/EDC → `.sabundle` → QA gates → ISO 3382-1 report
+  - `preflight` — machine-readable `MeshPreflightReport` JSON (watertightness, open/non-manifold edges, degenerates, signed volume, unit warnings) for `OBJ` / `GLB` / `glTF`
+  - `--preset fast|full`, `--extra-elements`, `--face-materials`, `--progress-jsonl` — **sidecar contract for [`rart-ar`](https://github.com/tk166/rart-ar)** background baking (see below)
   - `inspect`, `repair`, `dedupe`, `cavity` — mesh geometry hygiene, vertex welding, coplanar clustering, and topological per-component inward-normal checks (closed-shell signed volume + 3-ray parity nesting depth for rooms with interior obstacles/suspended panels)
   - `art`, `modart`, `bake`, `from-raves` — standalone ART form-factor integration, sparse state-space pole/EDC extraction, and bundle packaging
   - `gate`, `report`, `stages` — 7-check bundle QA gatekeeper and structured ISO 3382-1 JSON/text reports (`BakeReport`)
 - **Research & Benchmark Suite (`rart-eval`, `--features eval`)**:
   - Separate binary gated behind `--features eval` for reference-scene verification (BRAS CR2–CR4 / RS1–RS6, SRIRACHA SR/SRA), diffraction/ray-tracing comparisons, and analytic cross-checks.
 - **Library API for GUI / CI Integration**:
-  - `rart_baker::pipeline::build` (typed in-memory baking without temp directory glue)
+  - `rart_baker::pipeline::build` / `build_from_parts` / `build_with_progress` (typed in-memory baking without temp directory glue; the last one takes a stage-progress callback)
+  - `rart_baker::bake::bake` + `BakeRequest` / `BakePreset` (the whole sidecar flow: presets, element merge, leak probe, 6-band T20/T30/D50)
+  - `rart_baker::{analyze_mesh_preflight, MeshPreflightReport, probe_leaks, merge_elements, apply_face_materials}` (the Phase 3B contract types)
   - `rart_baker::preflight::check` (structured geometry, patch-resolution, and material checks)
   - `rart_baker::{check_bundle, BakeReport}` (programmatic QA & ISO 3382-1 reporting)
+
+> **Phase 3 Gate 2** (`tests/phase3b_gate2.rs`): a bare closed shoebox vs. the same room plus four
+> broadband `AbsorberBlock` panels, both baked with `--preset fast`, asserts `escaped_rays == 0` for both,
+> a physically plausible T20 drop across 500 Hz–4 kHz, a monotonic `--progress-jsonl` stream ending in
+> `done`, and `.sabundle` files that `Bundle::read` accepts.
 
 ## How to Use
 
@@ -53,7 +71,133 @@ rart-baker gate room.sabundle
 # 4. Generate ISO 3382-1 report (from bundle EDC summary or measured/rendered IR)
 rart-baker report room.sabundle
 rart-baker report room.sabundle --ir ir.json --fs 48000
+
+# 5. Mesh preflight as JSON (what `rart-ar`'s import dialog & red/yellow 3D overlay consume)
+rart-baker preflight --mesh room.glb --json
+rart-baker preflight --mesh room_mm.obj --scale 0.001 --y-up-to-z-up --json
+
+# 6. Interactive preview bake with parametric absorbers (what `rart-ar`'s bake button runs)
+rart-baker build room.obj --materials mats.csv -o room_fast.sabundle \
+  --preset fast --extra-elements acoustic_elements.json \
+  --face-materials face_materials.json --progress-jsonl
 ```
+
+### Phase 3B Sidecar Contract (`rart-ar` → `rart-baker`)
+
+Everything below is a **stable machine-readable interface**; the human-readable report always goes to
+`stderr` when `--progress-jsonl` is on.
+
+**1. `preflight --mesh <obj|glb|gltf> [--scale f] [--y-up-to-z-up] [--json]`**
+
+```json
+{"num_vertices":8,"num_triangles":12,"bbox_min":[0,0,0],"bbox_max":[6,5,3],
+ "extents_m":[6,5,3],"surface_area_m2":126.0,"signed_volume_m3":-90.0,
+ "open_boundary_edges":[],"non_manifold_edges":[],"degenerate_triangles":[],
+ "is_watertight":true,"scale_warning":null}
+```
+
+Field names are byte-identical to `rart_baker::MeshPreflightReport` (and to `rart-core`'s Workstream 3A
+struct). `signed_volume_m3` is **negative** for a correctly inward-wound room shell; `scale_warning`
+carries an actionable `--scale 0.001` / `--scale 0.01` hint when the model looks like `mm`/`cm`.
+
+**2. `--progress-jsonl`** — one JSON object per line on **stdout**:
+
+```text
+{"stage":"load_mesh","pct":8.0,"elapsed_ms":0,"detail":"Loaded 60 tris / 30 patches（房间 12 + 构件 48）"}
+{"stage":"art_rays","pct":40.0,"elapsed_ms":5112,"detail":"Traced 570880 rays over 30 patches（escaped 4596）"}
+{"stage":"edc_fit","pct":63.0,"elapsed_ms":5744,"detail":"Fitted band 3/6（500 Hz，T20 0.380 s）"}
+{"stage":"write_bundle","pct":92.0,"elapsed_ms":5962,"detail":"Writing .sabundle → …"}
+{"stage":"done","pct":100.0,"elapsed_ms":5978,"bundle_path":"…","band_hz":[125,250,500,1000,2000,4000],
+ "t20_s":[0.490,0.455,0.380,0.326,0.289,0.262],"t30_s":[…],"d50":[0.730,0.755,0.814,0.860,0.891,0.913],
+ "escaped_rays":0,"art_escaped_rays":4596,"total_rays":570880,"preset":"fast",
+ "num_triangles":60,"num_patches":30}
+{"stage":"error","pct":40.0,"elapsed_ms":5240,"error":"[⑤ MoD-ART] …"}
+```
+
+* `pct` is monotonic (enforced internally) and `elapsed_ms` never decreases.
+* **Parsing rule: only lines starting with `{"stage":` are events.** `rart-core`'s ART kernel prints a
+  few Chinese diagnostics to stdout (e.g. `⚠️ 镜面子核有 N 列整列为零…`); a sidecar cannot silence another
+  crate's `println!`, so ignore every other line.
+* `escaped_rays` is the **geometric leak probe** (`src/leak.rs`): rays cast from each triangle centroid,
+  offset 1 mm into the air cavity, in a deterministic Fibonacci sphere. **Exactly `0` ⟺ sealed room.**
+* `art_escaped_rays` is `rart-core`'s own counter — reported for transparency only. Measured to be a
+  **constant 4596** for a 3 m cube, a 6×5×3 m shoebox *and* a 20×15×8 m hall alike (grazing rays rejected
+  by the coplanar/edge epsilon), so it is **not** a leak indicator.
+* `d50` comes from the same Schroeder EDC recursion as `t20_s`/`t30_s`
+  (`D50 = 1 − EDC(50 ms)/EDC(0)`), so the three numbers never disagree. `null` = band not measurable.
+
+**2b. Exit codes — quality vs. success are separated.** `t60_gate_ok` (M2 gate ①: `max |T60 − Eyring| /
+T60 < 15 %`) is a **quality** signal carried in the `done` event, not a crash signal:
+
+| invocation | bundle written | M2 gate | exit code |
+|---|---|---|---|
+| sidecar (`--progress-jsonl` / `--preset fast` / `--extra-elements`) | ✅ | ✅ or ❌ | **0** |
+| sidecar | ❌ (any error) | — | `1` + `{"stage":"error",…}` |
+| plain legacy `build` (none of the above flags) | ✅ | ✅ | `0` |
+| plain legacy `build` | ✅ | ❌ | `1` (Phase 2 CI semantics kept) |
+
+Heavily treated rooms (a wall of `AbsorberBlock` panels) *always* fail the 15 % gate — ART's diffuse limit
+is Eyring and the two approximations diverge under strong absorption — so a sidecar must not report a
+successfully written `.sabundle` as a crash. The HUD should surface `t60_gate_ok=false` (and
+`worst_t60_err_pct`) as a quality warning.
+
+**3. `--preset fast|full`** — `fast` = 8 pts/m² / 256 rays per hemisphere / 4 poles per band (seconds,
+for slider-drag previews); `full` = 20 pts/m² / 500 rays / 6 poles (`--fem` optionally adds low-frequency
+pressure modes). The merged geometry is identical in both, so the two presets differ only in sampling
+density — they are directly comparable.
+
+**3b. `--materials` is optional.** `rart-ar` only passes it when the CSV really exists, so without it the
+material table is **derived from the OBJ's `usemtl Patch_<k>_Mat_<name>` names**: built-in preset when the
+name matches, otherwise a documented neutral fallback (`FALLBACK_ABSORPTION` α 0.12–0.20 / s 0.20).
+`--face-materials` inline coefficients then override everything, so the "no CSV + full face painting"
+flow is fully supported. The fallback warning is emitted **after** painting and is **coefficient-based**:
+it names only surfaces that are *still* sitting on the neutral coefficients (a painted face reusing the
+same material name is not flagged), so a fully painted room logs "未使用中性兜底" and a bare
+`Patch_<k>_Mat_default` catch-all logs exactly which surfaces are guesses. (`default` is deliberately
+**not** a preset alias — an untagged surface must stay neutral instead of silently becoming mineral wool.)
+
+**4. `--extra-elements <acoustic_elements.json>`** — watertight `AbsorberBlock` / `AcousticBaffle` boxes
+are merged into the room shell **before** ART (ART only sees the cavity bounded by the mesh, so an
+extra-room box would be invisible otherwise). Each element becomes 8 vertices / 12 triangles / **6 patches**
+(one per box face, because `SkipMode::PerPatch` requires coplanar patches) and 3 material slots
+(`front` / `back` / `side`), each 6-band. Boxes are pushed `air_gap_m + 2 mm` along `+normal` so they can
+never be coplanar with the wall.
+
+```json
+{"elements":[
+  {"kind":"absorber_block","id":"A1","enabled":true,"ab_group":"A",
+   "width_m":1.2,"height_m":0.6,"thickness_m":0.10,"air_gap_m":0.05,
+   "center":[1.5,0.0,1.5],"right":[1,0,0],"up":[0,0,1],"normal":[0,1,0],
+   "material":"mineral_wool_absorber"},
+  {"kind":"acoustic_baffle","id":"B1","width_m":2.0,"height_m":1.0,"thickness_m":0.10,
+   "center":[3.0,2.5,1.2],"yaw_deg":30,
+   "front_mat":{"name":"fabric","alpha":[0.10,0.30,0.70,0.90,0.90,0.90]},
+   "back_mat":"felt","side_mat":"acoustic_foam"}]}
+```
+
+* `kind`: `absorber_block` (aliases `AbsorberBlock`, `wall_flush`, `ceiling_cloud`, `corner_trap`) or
+  `acoustic_baffle` (`AcousticBaffle`, `floor_standing`, `ceiling_suspended`).
+* Material by **name**: looked up in the materials table first, then the built-in presets —
+  the 9 ids of `rart-ar`'s library mirrored band-for-band (`concrete`, `drywall`, `glass`, `carpet`,
+  `wood_slats`, `velvet_seats`, `mineral_wool_absorber`, `broadband_bass_trap`, `diffuser`, so a
+  name-only payload yields the same acoustics as the AR UI) plus three baker-only conveniences
+  (`acoustic_foam`, `ceiling_cloud`, `felt`); or inline `{alpha, scatter}` 6-band arrays.
+  `default` is deliberately **not** a preset (it means "untagged surface" → neutral).
+* Aliases accepted: `type`, `name`, `visible`, `position`, `size:[w,h,t]`, `airGap`, `rotation_y_deg`.
+
+**5. `--face-materials <face_materials.json>`** — per-face 6-band overrides applied **before** the element
+merge (`rart-ar`'s 5-layer face painter output):
+
+```json
+{"materials":{"carpet":{"alpha":[0.05,0.10,0.20,0.45,0.65,0.70],"scatter":[0.1,0.1,0.1,0.1,0.1,0.1]}},
+ "overrides":[{"triangles":[0,1,2],"material":"carpet"},
+              {"patch":3,"material":"felt"},
+              {"tri":7,"material":"carpet"}]}
+```
+
+> ⚠️ Inserting a material re-sorts the `BTreeMap` that defines ART's `material_id`, so
+> `rart-baker` remaps every existing `mesh.material_ids` on each insert. Skipping that step silently bakes
+> room walls with absorber coefficients (measured: 500 Hz T20 `0.442 → 0.081 s`).
 
 ### Rust Library Usage
 

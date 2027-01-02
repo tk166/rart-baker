@@ -23,8 +23,14 @@
 
 #[cfg(feature = "eval")]
 pub mod echo;
+pub mod bake;
+pub mod elements;
 pub mod error;
 mod fem_bake;
+pub mod leak;
+pub mod mesh_preflight;
+pub mod model_io;
+pub mod progress;
 #[cfg(feature = "eval")]
 pub mod iso3382;
 #[cfg(feature = "eval")]
@@ -42,6 +48,19 @@ pub mod preflight;
 pub mod report;
 
 pub use error::{BakerError, Stage};
+pub use bake::{bake, BakePreset, BakeRequest, BakeResult, BakeSummary};
+pub use elements::{
+    apply_face_materials, load_elements, merge_elements, AbGroup, AcousticElement,
+    BandMaterial, ElementKind, ElementMergeSummary, FaceGroup, FaceMaterialSummary, PanelBox,
+    WALL_CLEARANCE_M,
+};
+pub use leak::{probe_leaks, LeakProbeReport};
+pub use mesh_preflight::{
+    analyze_mesh_preflight, from_core_mesh as mesh_preflight_from_core,
+    MeshPreflightReport, MeshTransform,
+};
+pub use model_io::{load_any_mesh, TriMesh};
+pub use progress::{DonePayload, ProgressEvent, ProgressJsonl, StageProgress};
 #[cfg(feature = "eval")]
 pub use iso3382::{aggregate, point_from_band_irs, point_from_band_irs_with, point_from_ir,
                   point_from_ir_bands, BandParams, BandStat, PointParams,

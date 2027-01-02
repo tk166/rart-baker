@@ -1119,11 +1119,12 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
     // 空气吸收参数（`[文献]` BRAS 与 SRIRACHA 都给了实测温湿度，别用默认值）
     let humidity: f64 = arg_value(args, "--humidity").and_then(|v| v.parse().ok()).unwrap_or(50.0);
     let temperature: f64 = arg_value(args, "--temperature").and_then(|v| v.parse().ok()).unwrap_or(20.0);
-    // `--air-at lower|center`：空气吸收取 fc/√2（raves 口径）还是 fc（BRAS 口径）
-    // 共面跳过的粒度：per-patch（旧口径，默认）/ per-tri（合并后 patch 跨平面时用）
+    let (default_style, default_skip, defaults) = crate::pipeline::benchmark_art();
     let skip_mode = match arg_value(args, "--skip-coplanar").as_deref() {
         Some("per-tri") | Some("per-triangle") => rart_core::art::full_integrate::SkipMode::PerTriangle,
-        _ => rart_core::art::full_integrate::SkipMode::PerPatch,
+        Some("per-patch") => rart_core::art::full_integrate::SkipMode::PerPatch,
+        None => default_skip,
+        Some(v) => return Err(format!("unknown --skip-coplanar {v}").into()),
     };
     let air_at: f64 = match arg_value(args, "--air-at").as_deref() {
         Some("lower") => std::f64::consts::SQRT_2,
@@ -1145,21 +1146,15 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
         return Err(format!("法向多数朝外（朝内 {} / 朝外 {}）⇒ ART 会算错",
                            inward.inward, inward.outward));
     }
-    // 采样器：`--sampler raves|golden`（默认 raves；兼容 CLI 层 SACORE_SAMPLER 环境变量）
+    // 采样器：`--sampler interior|raves|golden`（默认 interior；兼容 CLI 层 SACORE_SAMPLER 环境变量）
     let style = match arg_value(args, "--sampler")
         .map(str::to_string)
         .or_else(|| std::env::var("SACORE_SAMPLER").ok())
     {
         Some(o) => rart_core::art::sampler::SamplerStyle::parse(&o)
             .ok_or_else(|| format!("未知采样器 {o}（可选 raves / golden / interior）"))?,
-        None => rart_core::art::sampler::SamplerStyle::Raves,
+        None => default_style,
     };
-    if let Some(sv) = sweep_s {
-        return cmd_art_sweep(
-            &mesh, &materials, Path::new(out), mesh_path, mat_path,
-            points, rays, &sv, style, humidity, temperature, air_at,
-        );
-    }
     println!("  材质 {} 种  {} 频段", materials.materials.len(), materials.band_centers_hz.len());
     println!("  采样器 {}（环境变量 SACORE_SAMPLER = {:?}）",
              style.name(), std::env::var("SACORE_SAMPLER").ok());
@@ -1177,11 +1172,15 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
         {
             Some(v) => rart_core::art::kernel::Visibility::parse(&v)
                 .ok_or_else(|| format!("未知 --visibility {v}（可选 intersect / union）"))?,
-            None => Default::default(),
+            None => defaults.visibility,
         },
-        fill_empty_diffuse: args.iter().any(|a| a == "--fill-empty-diffuse")
-            || std::env::var("RART_FILL_EMPTY_DIFFUSE").map(|v| v == "1" || v == "true")
-                .unwrap_or(false),
+        fill_empty_diffuse: if args.iter().any(|a| a == "--no-fill-empty-diffuse") {
+            false
+        } else {
+            args.iter().any(|a| a == "--fill-empty-diffuse")
+                || std::env::var("RART_FILL_EMPTY_DIFFUSE").map(|v| v == "1" || v == "true")
+                    .unwrap_or(defaults.fill_empty_diffuse)
+        },
         dump_rays: arg_value(args, "--dump-rays").and_then(|v| v.parse().ok())
             .or_else(|| std::env::var("RART_DUMP_RAYS").ok().and_then(|v| v.parse().ok())),
     };
@@ -1192,6 +1191,12 @@ fn cmd_art(args: &[String]) -> rart_core::Result<()> {
                  art_opts.visibility.name(), art_opts.fill_empty_diffuse, art_opts.dump_rays);
     }
 
+    if let Some(sv) = sweep_s {
+        return cmd_art_sweep(
+            &mesh, &materials, Path::new(out), mesh_path, mat_path,
+            points, rays, &sv, style, skip_mode, &art_opts, humidity, temperature, air_at,
+        );
+    }
     let t = std::time::Instant::now();
     // `[PLAN22_6 R-4]` 统一使用 ISO 标准大气压 101.325 kPa 与 `AirParams` 入口
     // （`--air-at upper` 保留旧 `integrate_full_opts` 兼容路径，同样用 101.325 kPa）。
@@ -1320,13 +1325,14 @@ fn cmd_art_sweep(
     mesh: &rart_core::Mesh, materials: &rart_core::bundle::Materials, out: &Path,
     mesh_path: &str, _mat_path: &str, points: f64, rays: usize, svals: &[f64],
     style: rart_core::art::sampler::SamplerStyle,
+    skip_mode: rart_core::art::full_integrate::SkipMode, art_opts: &ArtOpts,
     humidity: f64, temperature: f64, air_at: f64,
 ) -> rart_core::Result<()> {
     println!("=== 散射系数扫描（一次积分，{} 个 s；采样器 {}，{humidity:.1}%RH / {temperature:.1}°C）===",
              svals.len(), style.name());
     let t0 = std::time::Instant::now();
-    let raw = rart_core::art::full_integrate::integrate_raw_with(style, mesh, points, rays)?;
-    let mut model = rart_core::art::kernel::assemble(&raw, mesh, rays, points, 343.2)?;
+    let raw = rart_core::art::full_integrate::integrate_raw_opts(style, mesh, points, rays, skip_mode, art_opts)?;
+    let mut model = rart_core::art::kernel::assemble_with(&raw, mesh, rays, points, 343.2, art_opts)?;
     model.patch_material = rart_core::art::kernel::patch_materials_from_mesh(mesh);
     println!("  积分完成 {:.1}s：{} 个 patch，{} 条可见路径",
              t0.elapsed().as_secs_f64(), model.num_patches, model.num_paths);

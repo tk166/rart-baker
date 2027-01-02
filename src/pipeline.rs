@@ -11,6 +11,7 @@
 use rart_core::bundle::{Bundle, FORMAT_VERSION};
 
 use crate::error::{BakerError, Stage};
+use crate::progress::{Stage as ProgressStage, StageProgress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -278,6 +279,29 @@ pub struct BuildOutcome {
     pub tilt: Vec<TiltRow>,
     /// 输入预检（Warn 级的项意味着"这次的结果可能不可信"）
     pub preflight: crate::preflight::Report,
+    /// 逐带 T20 / T30 / D50（`--progress-jsonl` 的 `done` 事件直接取这个）
+    pub bands: Vec<BandEnergyRow>,
+    /// ART 自己的"没打到任何面"计数（`ArtModel::raw_escaped`）。
+    ///
+    /// ⚠️ **不要拿它当几何漏声的判据**：`[实测 2027-01-01]` 3×3×3、6×5×3、20×15×8 m 三个
+    /// 完全闭合的鞋盒都给出同一个 4596（只随 `rays_per_hemisphere` 线性变化）
+    /// ⇒ 那是掠射射线被共面/边沿判据拒掉的**采样底噪**。
+    /// 真正的漏声判据是 [`crate::leak::probe_leaks`]。
+    pub art_escaped_rays: usize,
+    /// ART 发射的射线总数
+    pub art_total_rays: usize,
+}
+
+/// 单个频段的**能量类**指标（全部来自同一次 EDC 递推，口径自洽）。
+///
+/// * `t20_s` / `t30_s`：−5…−25 dB / −5…−35 dB 段斜率按 60 dB 外推；
+/// * `d50`：50 ms 内能量占比，由 Schroeder 反向积分直接给出（见 [`d50_from_energy`]）。
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct BandEnergyRow {
+    pub band_hz: f64,
+    pub t20_s: Option<f64>,
+    pub t30_s: Option<f64>,
+    pub d50: Option<f64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -313,16 +337,24 @@ pub struct TiltRow {
 /// 若 `opts.work` 非空，会额外将 ART 中间量（`path_*.csv` / `ART_kernel_band_*.mtx`）
 /// 写出到工作目录供离线排查；若 `opts.work` 为空，则全程纯内存执行。
 pub fn build(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
-    build_inner(opts, false)
+    build_with_progress(opts, false, &mut |_| {})
 }
 
 /// 与 build 相同，另求低频声压模态并写入 fem_modes.bin。
 /// 沿用 fem 评估的 0.25 m 体素、120 Hz 上限、60 个候选特征对和 0.5 m 采样。
 pub fn build_with_fem(opts: &BuildOpts) -> Result<BuildOutcome, BakerError> {
-    build_inner(opts, true)
+    build_with_progress(opts, true, &mut |_| {})
 }
 
-fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerError> {
+/// 带**阶段进度回调**的一键烘焙（`--progress-jsonl` 的数据源，`PLAN22_6 Phase 3B §3.2`）。
+///
+/// 回调只在**真实阶段边界**触发——载入完成 / ART 积分完成 / 逐带 EDC 拟合 / 写盘 / 门禁——
+/// 而不是按时间猜百分比：`rart-ar` 的进度条必须能对上真实工作量。
+pub fn build_with_progress(
+    opts: &BuildOpts,
+    with_fem: bool,
+    progress: &mut dyn FnMut(&StageProgress),
+) -> Result<BuildOutcome, BakerError> {
     if !opts.mesh.exists() {
         return Err(BakerError::new(
             Stage::Load,
@@ -341,7 +373,28 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
         .map_err(|e| BakerError::new(Stage::Materials, e))?;
     let mesh = rart_core::Mesh::from_raves_obj(&opts.mesh, Some(&mats))
         .map_err(|e| BakerError::new(Stage::Load, e))?;
+    progress(&StageProgress::new(
+        ProgressStage::LoadMesh,
+        8.0,
+        format!(
+            "Loaded {} tris / {} patches（{}）",
+            mesh.num_triangles(),
+            mesh.num_patches(),
+            opts.mesh.display()
+        ),
+    ));
+    build_from_parts(opts, mats, mesh, with_fem, progress)
+}
 
+/// 用**内存里的网格与材质**烘焙：`--extra-elements` / `--face-materials` 合并之后走这里
+/// （合并后的几何必须在 ART **之前**就位，否则"加了吸声板"等于没加）。
+pub fn build_from_parts(
+    opts: &BuildOpts,
+    mats: rart_core::bundle::Materials,
+    mesh: rart_core::Mesh,
+    with_fem: bool,
+    progress: &mut dyn FnMut(&StageProgress),
+) -> Result<BuildOutcome, BakerError> {
     // ── ② 输入预检（超出设计范围的输入提前拦截/警告）
     let pf = crate::preflight::check(
         &mesh,
@@ -371,9 +424,7 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
     }
 
     // ── ④ ART 形状因子与传递核积分（内存直传，显式 AirParams）
-    let style = rart_core::art::sampler::SamplerStyle::Raves;
-    let skip_mode = rart_core::art::full_integrate::SkipMode::PerPatch;
-    let art_opts = rart_core::art::kernel::ArtOpts::default();
+    let (style, skip_mode, art_opts) = benchmark_art();
     let model = rart_core::art::full_integrate::integrate_full_air_opts(
         style,
         &mesh,
@@ -390,6 +441,14 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
         write_art_work_dir(&opts.work, &model)
             .map_err(|e| BakerError::new(Stage::Integrate, e))?;
     }
+    progress(&StageProgress::new(
+        ProgressStage::ArtRays,
+        40.0,
+        format!(
+            "Traced {} rays over {} patches（escaped {}）",
+            model.raw_total_rays, model.num_patches, model.raw_escaped
+        ),
+    ));
 
     // ── ⑤ MoD-ART 模态分解 + 逐带 EDC（单次建 SSM、单次 ARPACK、零重跑）
     let short_mode = match opts.short_delay.as_str() {
@@ -422,6 +481,8 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
 
     let mut all_modes = Vec::new();
     let mut band_summary = Vec::new();
+    let mut bands_out: Vec<BandEnergyRow> = Vec::with_capacity(model.band_kernels.len());
+    let n_bands = model.band_kernels.len().max(1);
     for (bi, bk) in model.band_kernels.iter().enumerate() {
         let band = bi + 1;
         let kernel = plan.kernel(&bk.kernel)
@@ -473,7 +534,28 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
             record_short: r.record_short,
             tail_db: Some(r.tail_db),
         });
+        // D50 与 T20/T30 出自**同一次** EDC 递推，口径自洽（见 `d50_from_energy`）
+        bands_out.push(BandEnergyRow {
+            band_hz: fc,
+            t20_s: r.t20,
+            t30_s: r.t30,
+            d50: d50_from_energy(&dec.energy, edc_rec.fs),
+        });
         all_modes.extend(poles.modes);
+        progress(&StageProgress::new(
+            ProgressStage::EdcFit,
+            40.0 + 46.0 * (bi + 1) as f64 / n_bands as f64,
+            format!(
+                "Fitted band {}/{}（{} Hz，T20 {}）",
+                bi + 1,
+                n_bands,
+                if fc.is_finite() { format!("{fc:.0}") } else { "?".into() },
+                match r.t20 {
+                    Some(t) => format!("{t:.3} s"),
+                    None => "记录不足".into(),
+                }
+            ),
+        ));
     }
     if all_modes.is_empty() {
         return Err(BakerError::new(Stage::Modal, "未求得任何有效模态"));
@@ -540,7 +622,21 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
         rart_core::phys::air::BandFreqEval::LowerBoundary => "lower".into(),
     });
     recipe.sampler = Some(style.name().to_string());
-    recipe.skip_mode = Some("per-patch".into());
+    recipe.skip_mode = Some(match skip_mode {
+        rart_core::art::full_integrate::SkipMode::PerTriangle => "per-tri",
+        rart_core::art::full_integrate::SkipMode::PerPatch => "per-patch",
+    }.into());
+    recipe.fs = Some(opts.fs);
+    recipe.nev = Some(opts.nev);
+    recipe.short_delay = Some(if opts.short_delay.is_empty() {
+        "error".to_owned()
+    } else {
+        opts.short_delay.clone()
+    });
+    recipe.visibility = Some(art_opts.visibility.name().to_owned());
+    recipe.fill_empty_diffuse = Some(art_opts.fill_empty_diffuse);
+    recipe.diffuse_columns_filled = Some(model.diffuse_columns_filled);
+    recipe.specular_columns_filled = Some(model.specular_columns_filled);
     recipe.geom_hash = Some(geom_hash);
 
     let fem_modes = if with_fem {
@@ -579,6 +675,11 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
     };
     bundle.topology.mean_absorption = mean_alpha(&bundle).to_vec();
 
+    progress(&StageProgress::new(
+        ProgressStage::WriteBundle,
+        92.0,
+        format!("Writing .sabundle → {}", opts.out.display()),
+    ));
     bundle
         .write(&opts.out)
         .map_err(|e| BakerError::new(Stage::Package, format!("写出产物失败: {e}")))?;
@@ -596,12 +697,24 @@ fn build_inner(opts: &BuildOpts, with_fem: bool) -> Result<BuildOutcome, BakerEr
     let t60 = t60_vs_analytic_with(&bundle, opts.air);
     #[allow(deprecated)]
     let tilt = level_tilt(&bundle, opts.fs);
+    progress(&StageProgress::new(
+        ProgressStage::WriteBundle,
+        97.0,
+        format!(
+            "Verified bundle（{} modes / {} paths，门禁通过）",
+            bundle.poles.modes.len(),
+            n_paths
+        ),
+    ));
     Ok(BuildOutcome {
         bundle,
         verdict,
         t60,
         tilt,
         preflight: pf,
+        bands: bands_out,
+        art_escaped_rays: model.raw_escaped,
+        art_total_rays: model.raw_total_rays,
     })
 }
 
@@ -611,6 +724,42 @@ fn now_unix_s() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("{secs}")
+}
+
+/// **D50**（50 ms 内能量占比）——由 Schroeder 反向积分直接给出。
+///
+/// 定义 `EDC(t) = ∫ₜ^∞ h²(τ)dτ`（Schroeder 反向积分），于是
+/// `∫₀^{50 ms} h² dt = EDC(0) − EDC(50 ms)`，取比值：
+///
+/// ```text
+/// D50 = 1 − EDC(50 ms) / EDC(0)
+/// ```
+///
+/// ⇒ 与 ISO 3382-1 的 D50 定义**等价**（不是近似），而且与 T20/T30 出自同一份
+/// `modart::edc` 递推能量，报告内部不会出现"两个口径打架"。
+///
+/// ⚠️ `energy` 必须是**逐样本能量**（`Decay::energy` / `EdcResult::energy`），不是 EDC 本身。
+pub fn d50_from_energy(energy: &[f64], fs: f64) -> Option<f64> {
+    if energy.len() < 8 || !(fs > 0.0) || !fs.is_finite() {
+        return None;
+    }
+    let mut edc = vec![0.0f64; energy.len()];
+    let mut acc = 0.0f64;
+    for k in (0..energy.len()).rev() {
+        acc += energy[k].max(0.0);
+        edc[k] = acc;
+    }
+    let e0 = edc[0];
+    if !(e0 > 0.0) || !e0.is_finite() {
+        return None;
+    }
+    let k50 = ((0.05 * fs).round() as usize).min(energy.len() - 1);
+    let d = 1.0 - edc[k50] / e0;
+    if d.is_finite() {
+        Some(d.clamp(0.0, 1.0))
+    } else {
+        None
+    }
 }
 
 fn write_art_work_dir(
@@ -874,4 +1023,35 @@ pub fn level_tilt(b: &Bundle, fs: f64) -> Vec<TiltRow> {
         TiltRow { band_hz: centers.get(band).copied().unwrap_or(f64::NAN),
                   modal_db: md, diffuse_db: dd, diff_db: md - dd }
     }).collect()
+}
+
+/// Shared solver settings for build and art, matching the published five-room benchmark.
+pub(crate) fn benchmark_art() -> (
+    rart_core::art::sampler::SamplerStyle,
+    rart_core::art::full_integrate::SkipMode,
+    rart_core::art::kernel::ArtOpts,
+) {
+    use rart_core::art::{
+        full_integrate::SkipMode,
+        kernel::{ArtOpts, Visibility},
+        sampler::SamplerStyle,
+    };
+    (
+        SamplerStyle::Interior,
+        SkipMode::PerTriangle,
+        ArtOpts {
+            visibility: Visibility::Intersect,
+            fill_empty_diffuse: true,
+            dump_rays: None,
+        },
+    )
+}
+
+#[test]
+fn art_defaults_match_site_replay() {
+    let (style, skip, opts) = benchmark_art();
+    assert_eq!(style.name(), "interior");
+    assert_eq!(skip, rart_core::art::full_integrate::SkipMode::PerTriangle);
+    assert_eq!(opts.visibility.name(), "intersect");
+    assert!(opts.fill_empty_diffuse);
 }

@@ -215,6 +215,16 @@ wall,0.50,0.50,0.50,0.50,0.50,0.50
     assert!(outcome.verdict.ok(), "产物门禁应通过: {:?}", outcome.verdict);
     assert_eq!(outcome.bundle.manifest.version, rart_core::bundle::FORMAT_VERSION);
     assert!(outcome.bundle.manifest.generator.starts_with("rart-baker"));
+    let recipe = &outcome.bundle.manifest.recipe;
+    assert_eq!(recipe.sampler.as_deref(), Some("interior"));
+    assert_eq!(recipe.skip_mode.as_deref(), Some("per-tri"));
+    assert_eq!(recipe.fs, Some(1000.0));
+    assert_eq!(recipe.nev, Some(4));
+    assert_eq!(recipe.short_delay.as_deref(), Some("clamp"));
+    assert_eq!(recipe.visibility.as_deref(), Some("intersect"));
+    assert_eq!(recipe.fill_empty_diffuse, Some(true));
+    assert!(recipe.specular_columns_filled.is_some());
+    assert!(recipe.diffuse_columns_filled.is_some());
     assert_eq!(outcome.bundle.manifest.recipe.air_temperature_c, Some(21.5));
     assert_eq!(outcome.bundle.manifest.recipe.air_humidity_pct, Some(40.0));
     assert_eq!(outcome.bundle.manifest.recipe.air_band_eval.as_deref(), Some("center"));
